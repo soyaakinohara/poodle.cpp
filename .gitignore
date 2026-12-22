@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+*.exe
+*.dll
+*.so
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# User local presets & converted vector cache (may contain local paths / API keys)
+presets.json
+.cvec_cache/
+
+# Local benchmarks, logs, and scratch diagnostics
+*.log
+aozora_corpus.txt
+bench_*
+run_bench_*
+diag_*
+test_prefill_*
+test_e2e.py

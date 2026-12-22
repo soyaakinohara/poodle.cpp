@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>poodle.cpp Dashboard</title>
+<style>
+  :root {
+    --bg: #111317;
+    --surface: #181b21;
+    --surface-2: #1f242d;
+    --border: #2a303c;
+    --text: #e6e9ef;
+    --muted: #8b94a5;
+    --blue: #3b82f6;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --cyan: #06b6d4;
+    --purple: #a855f7;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans JP", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+    padding: 20px;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; }
+
+  /* Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding-bottom: 16px; margin-bottom: 18px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.01em; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .badge {
+    font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 4px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .badge.status-idle { color: var(--green); border-color: #1e462b; background: #132219; }
+  .badge.status-prefill { color: var(--blue); border-color: #1d3b6b; background: #131e33; }
+  .badge.status-decode { color: var(--amber); border-color: #5c3d0e; background: #261c0d; }
+  .badge.on { color: var(--text); border-color: #364154; }
+  .badge.auth-on { color: var(--purple); border-color: #4c2873; background: #1f142b; }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px;
+  }
+  @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 6px; }
+  .kpi-value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .c-blue { color: var(--blue); }
+  .c-green { color: var(--green); }
+  .c-amber { color: var(--amber); }
+  .c-cyan { color: var(--cyan); }
+  .c-purple { color: var(--purple); }
+
+  /* Charts Row */
+  .charts-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px;
+  }
+  @media (max-width: 960px) { .charts-grid { grid-template-columns: 1fr; } }
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;
+  }
+  .card-title { font-size: 13px; font-weight: 700; color: var(--text); }
+  .legend { display: flex; gap: 12px; font-size: 11px; color: var(--muted); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+  .chart-box { width: 100%; height: 200px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; }
+
+  /* Memory Bars */
+  .mem-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;
+  }
+  @media (max-width: 800px) { .mem-grid { grid-template-columns: 1fr; } }
+  .bar-row { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+  .bar-track { height: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 3px; overflow: hidden; }
+  .bar-fill { height: 100%; transition: width 0.25s ease; }
+
+  /* Table */
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+  td.num, th.num { text-align: right; }
+  tr:last-child td { border-bottom: none; }
+  .empty { text-align: center; color: var(--muted); padding: 20px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <h1>poodle.cpp</h1>
+      <span id="status-badge" class="badge status-idle">IDLE</span>
+      <span id="preset-badge" class="badge on">preset: -</span>
+    </div>
+    <div class="badges">
+      <span id="tp-badge" class="badge on">GPU: -</span>
+      <span id="ctx-badge" class="badge">ctx: -</span>
+      <span id="dflash-badge" class="badge">DFlash-2: -</span>
+      <span id="vision-badge" class="badge">Vision: -</span>
+      <span id="cvec-badge" class="badge">CVec: -</span>
+      <span id="auth-badge" class="badge">API Key: OFF</span>
+      <span id="endpoint-badge" class="badge mono">-</span>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="card">
+      <div class="kpi-label">Prefill Speed (Last / Peak)</div>
+      <div class="kpi-value c-blue"><span id="kpi-prefill">-</span> <span style="font-size:13px;font-weight:500;">t/s</span></div>
+      <div class="kpi-sub">Peak: <span id="kpi-prefill-peak">-</span> t/s | Avg: <span id="kpi-prefill-avg">-</span> t/s</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Decode Speed (Last / Peak)</div>
+      <div class="kpi-value c-green"><span id="kpi-decode">-</span> <span style="font-size:13px;font-weight:500;">t/s</span></div>
+      <div class="kpi-sub">Peak: <span id="kpi-decode-peak">-</span> t/s | Avg: <span id="kpi-decode-avg">-</span> t/s</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Step Latency &amp; DFlash-2 Draft</div>
+      <div class="kpi-value c-purple"><span id="kpi-ms-step">-</span> <span style="font-size:13px;font-weight:500;">ms/step</span></div>
+      <div class="kpi-sub">mean_len: <span id="kpi-mean-len">-</span> tok/step | Accept: <span id="kpi-acc">-</span>%</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Total Requests &amp; Tokens</div>
+      <div class="kpi-value"><span id="kpi-reqs">0</span> <span style="font-size:13px;font-weight:500;color:var(--muted);">req</span></div>
+      <div class="kpi-sub">Prefill: <span id="kpi-tot-p">0</span> | Decode: <span id="kpi-tot-d">0</span> tok</div>
+    </div>
+  </div>
+
+  <div class="mem-grid">
+    <div class="card">
+      <div class="bar-row">
+        <span class="c-amber" style="font-weight:600;">GPU 0 VRAM</span>
+        <span id="mem-gpu0-txt">-</span>
+      </div>
+      <div class="bar-track"><div id="mem-gpu0-bar" class="bar-fill" style="width:0%;background:var(--amber);"></div></div>
+      <div class="kpi-sub" id="mem-gpu0-sub">Util: -% | Temp: -°C</div>
+    </div>
+    <div class="card">
+      <div class="bar-row">
+        <span class="c-cyan" style="font-weight:600;">GPU 1 VRAM</span>
+        <span id="mem-gpu1-txt">-</span>
+      </div>
+      <div class="bar-track"><div id="mem-gpu1-bar" class="bar-fill" style="width:0%;background:var(--cyan);"></div></div>
+      <div class="kpi-sub" id="mem-gpu1-sub">Util: -% | Temp: -°C</div>
+    </div>
+    <div class="card">
+      <div class="bar-row">
+        <span class="c-purple" style="font-weight:600;">System RAM</span>
+        <span id="mem-ram-txt">-</span>
+      </div>
+      <div class="bar-track"><div id="mem-ram-bar" class="bar-fill" style="width:0%;background:var(--purple);"></div></div>
+      <div class="kpi-sub" id="mem-ram-sub">Uptime: -</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Prefill Throughput (per second, t/s)</span>
+        <span class="mono c-blue" style="font-size:12px;font-weight:700;" id="live-prefill-tps">0.0 t/s</span>
+      </div>
+      <svg id="chart-prefill-tps" class="chart-box" viewBox="0 0 560 200" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">Decode Throughput (per second, t/s)</span>
+        <span class="mono c-green" style="font-size:12px;font-weight:700;" id="live-decode-tps">0.00 t/s</span>
+      </div>
+      <svg id="chart-decode-tps" class="chart-box" viewBox="0 0 560 200" preserveAspectRatio="none"></svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <span class="card-title">Recent Requests</span>
+      <span class="kpi-sub" id="last-update">-</span>
+    </div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Endpoint</th>
+            <th class="num">Prompt tok</th>
+            <th class="num">Cache</th>
+            <th class="num">Prefill (s)</th>
+            <th class="num">Prefill (t/s)</th>
+            <th class="num">Gen tok</th>
+            <th class="num">Decode (t/s)</th>
+            <th class="num">ms/step</th>
+            <th class="num">mean_len</th>
+          </tr>
+        </thead>
+        <tbody id="req-tbody">
+          <tr><td colspan="10" class="empty">No requests yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function fmtNum(v, d = 1) {
+  if (v === null || v === undefined || Number.isNaN(v)) return "-";
+  return Number(v).toFixed(d);
+}
+function fmtInt(v) {
+  if (v === null || v === undefined) return "0";
+  return Number(v).toLocaleString("en-US");
+}
+function fmtUptime(sec) {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = Math.floor(sec % 60);
+  return `${h}h ${String(m).padStart(2,"0")}m ${String(s).padStart(2,"0")}s`;
+}
+
+function drawLiveLineChart(svgId, samples, valueKey, color, minCeil) {
+  const svg = $(svgId);
+  const W = 560, H = 200, PL = 48, PR = 14, PT = 14, PB = 22;
+  const cw = W - PL - PR, ch = H - PT - PB;
+  if (!samples || !samples.length) {
+    svg.innerHTML = `<text x="${W/2}" y="${H/2}" fill="#8b94a5" font-size="12" text-anchor="middle">Collecting metrics...</text>`;
+    return;
+  }
+  const vals = samples.map(s => Number(s[valueKey] || 0));
+  const rawMax = Math.max(minCeil, ...vals);
+  const maxVal = Math.ceil(rawMax * 1.15);
+
+  let out = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = PT + (ch * i / 4);
+    const lv = Math.round(maxVal * (1 - i / 4));
+    out += `<line x1="${PL}" y1="${y}" x2="${W-PR}" y2="${y}" stroke="#232833" stroke-width="1"/>`;
+    out += `<text x="${PL-6}" y="${y+4}" fill="#8b94a5" font-size="10" text-anchor="end">${lv}</text>`;
+  }
+
+  const n = samples.length;
+  const pts = vals.map((v, i) => {
+    const x = PL + (n === 1 ? cw : (cw * i / (n - 1)));
+    const y = PT + ch * (1 - Math.max(0, v) / maxVal);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+  out += `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${pts}"/>`;
+
+  // X-axis time labels (left, mid, right)
+  const firstLbl = samples[0].label || "";
+  const midLbl = samples[Math.floor(n / 2)].label || "";
+  const lastLbl = samples[n - 1].label || "";
+  out += `<text x="${PL}" y="${H-5}" fill="#8b94a5" font-size="9" text-anchor="start">${firstLbl}</text>`;
+  if (n > 4) {
+    out += `<text x="${PL + cw / 2}" y="${H-5}" fill="#8b94a5" font-size="9" text-anchor="middle">${midLbl}</text>`;
+  }
+  out += `<text x="${W-PR}" y="${H-5}" fill="#8b94a5" font-size="9" text-anchor="end">${lastLbl}</text>`;
+  svg.innerHTML = out;
+}
+
+let _polling = false;
+async function poll() {
+  if (_polling) return;
+  _polling = true;
+  try {
+    const res = await fetch("/api/metrics", { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+
+    const sb = $("status-badge");
+    const st = (d.state || "IDLE").toUpperCase();
+    sb.textContent = st;
+    sb.className = "badge " + (st === "PREFILL" ? "status-prefill" : st === "DECODE" ? "status-decode" : "status-idle");
+
+    $("preset-badge").textContent = "preset: " + (d.preset_name || d.model_id || "-");
+    $("tp-badge").textContent = "GPU: " + (d.tp_size || 2) + "x";
+    $("ctx-badge").textContent = "ctx: " + fmtInt(d.max_ctx);
+    $("dflash-badge").textContent = "DFlash-2: " + (d.dflash_enabled ? "ON" : "OFF");
+    $("dflash-badge").className = "badge" + (d.dflash_enabled ? " on" : "");
+    $("vision-badge").textContent = "Vision: " + (d.vision_enabled ? "ON" : "OFF");
+    $("vision-badge").className = "badge" + (d.vision_enabled ? " on" : "");
+    $("cvec-badge").textContent = "CVec: " + (d.cvec_enabled ? `ON (${d.cvec_dose})` : "OFF");
+    $("cvec-badge").className = "badge" + (d.cvec_enabled ? " on" : "");
+    $("auth-badge").textContent = "API Key: " + (d.api_key_enabled ? "ON" : "OFF");
+    $("auth-badge").className = "badge" + (d.api_key_enabled ? " auth-on" : "");
+    $("endpoint-badge").textContent = `http://${d.host}:${d.port}/v1`;
+
+    const s = d.summary || {};
+    $("kpi-prefill").textContent = fmtNum(s.last_prompt_tps, 1);
+    $("kpi-prefill-peak").textContent = fmtNum(s.peak_prompt_tps, 1);
+    $("kpi-prefill-avg").textContent = fmtNum(s.avg_prompt_tps, 1);
+
+    $("kpi-decode").textContent = fmtNum(s.last_decode_tps, 2);
+    $("kpi-decode-peak").textContent = fmtNum(s.peak_decode_tps, 2);
+    $("kpi-decode-avg").textContent = fmtNum(s.avg_decode_tps, 2);
+
+    $("kpi-ms-step").textContent = fmtNum(s.last_ms_per_step, 1);
+    $("kpi-mean-len").textContent = fmtNum(s.last_mean_len, 2);
+    $("kpi-acc").textContent = fmtNum(s.last_accept_pct, 1);
+
+    $("kpi-reqs").textContent = fmtInt(s.total_requests);
+    $("kpi-tot-p").textContent = fmtInt(s.total_prompt_tokens);
+    $("kpi-tot-d").textContent = fmtInt(s.total_decode_tokens);
+
+    const hw = d.hardware || {};
+    if (hw.gpus && hw.gpus[0]) {
+      const g0 = hw.gpus[0];
+      $("mem-gpu0-txt").textContent = `${fmtInt(g0.used_mib)} / ${fmtInt(g0.total_mib)} MiB (${g0.pct}%)`;
+      $("mem-gpu0-bar").style.width = `${g0.pct}%`;
+      $("mem-gpu0-sub").textContent = `Util: ${g0.util}% | Temp: ${g0.temp}°C`;
+    }
+    if (hw.gpus && hw.gpus[1]) {
+      const g1 = hw.gpus[1];
+      $("mem-gpu1-txt").textContent = `${fmtInt(g1.used_mib)} / ${fmtInt(g1.total_mib)} MiB (${g1.pct}%)`;
+      $("mem-gpu1-bar").style.width = `${g1.pct}%`;
+      $("mem-gpu1-sub").textContent = `Util: ${g1.util}% | Temp: ${g1.temp}°C`;
+    }
+    if (hw.ram_total_gb) {
+      $("mem-ram-txt").textContent = `${fmtNum(hw.ram_used_gb, 2)} / ${fmtNum(hw.ram_total_gb, 2)} GB (${hw.ram_pct}%)`;
+      $("mem-ram-bar").style.width = `${hw.ram_pct}%`;
+      $("mem-ram-sub").textContent = `Uptime: ${fmtUptime(d.uptime_s || 0)}`;
+    }
+
+    $("live-prefill-tps").textContent = `${fmtNum(s.live_prefill_tps, 1)} t/s`;
+    $("live-decode-tps").textContent = `${fmtNum(s.live_decode_tps, 2)} t/s`;
+    const tpsHist = d.tps_history || [];
+    drawLiveLineChart("chart-prefill-tps", tpsHist, "prefill_tps", "#3b82f6", 100);
+    drawLiveLineChart("chart-decode-tps", tpsHist, "decode_tps", "#22c55e", 20);
+
+    const tb = $("req-tbody");
+    const reqs = (d.requests || []).slice().reverse().slice(0, 20);
+    if (!reqs.length) {
+      tb.innerHTML = `<tr><td colspan="10" class="empty">No requests yet</td></tr>`;
+    } else {
+      tb.innerHTML = reqs.map(r => `
+        <tr>
+          <td class="mono">${r.time}</td>
+          <td class="mono">${r.endpoint}</td>
+          <td class="num">${fmtInt(r.prompt_n)}</td>
+          <td class="num c-cyan">${r.cache_n ? fmtInt(r.cache_n) : "-"}</td>
+          <td class="num">${fmtNum(r.prompt_ms / 1000, 2)}s</td>
+          <td class="num c-blue" style="font-weight:600;">${fmtNum(r.prompt_tps, 1)}</td>
+          <td class="num">${fmtInt(r.predicted_n)}</td>
+          <td class="num c-green" style="font-weight:600;">${fmtNum(r.decode_tps, 2)}</td>
+          <td class="num">${fmtNum(r.ms_per_step, 1)}</td>
+          <td class="num c-purple">${fmtNum(r.mean_len, 2)}</td>
+        </tr>`).join("");
+    }
+    $("last-update").textContent = "Updated: " + new Date().toLocaleTimeString();
+  } catch (e) {} finally {
+    _polling = false;
+  }
+}
+
+poll();
+setInterval(poll, 250);
+</script>
+</body>
+</html>
