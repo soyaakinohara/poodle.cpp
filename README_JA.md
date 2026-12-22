@@ -140,6 +140,6 @@ python server.py \
 
 ## ライセンス・謝辞
 
-**[MIT License](LICENSE)** のもとで公開しています。
+**[MIT License](LICENSE)** のもとで公開しています（サードパーティ表記は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照）。
 
 `poodle.cpp` は GGUF コンテナ仕様、Q4_K / Q8_1 量子化ブロックレイアウト、Muse Glimmer 1.5 / DFlash-2 / ATEM 仕様、およびマルチモーダル前処理仕様において [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp)（MIT License, Copyright (c) 2023-2026 The ggml authors）を参考にしています。

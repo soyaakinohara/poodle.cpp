@@ -140,6 +140,6 @@ python server.py \
 
 ## License & Acknowledgments
 
-Released under the **[MIT License](LICENSE)**.
+Released under the **[MIT License](LICENSE)** (see also [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 `poodle.cpp` references the GGUF format, Q4_K / Q8_1 quantization block layouts, Muse Glimmer 1.5 / DFlash-2 / ATEM specifications, and multimodal vision preprocessing conventions from [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT License, Copyright (c) 2023-2026 The ggml authors).

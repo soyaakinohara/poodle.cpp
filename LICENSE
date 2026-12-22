@@ -20,14 +20,3 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----
-
-Third-Party Attributions:
-
-poodle.cpp references the GGUF container specification, Q4_K / Q8_1 quantization
-block layouts, Muse Glimmer 1.5 / DFlash-2 / ATEM model specifications, and
-multimodal vision preprocessing conventions from llama.cpp / ggml:
-
-  llama.cpp / ggml — MIT License
-  Copyright (c) 2023-2026 The ggml authors
-  https://github.com/ggml-org/llama.cpp
