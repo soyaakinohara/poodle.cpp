@@ -56,6 +56,14 @@ float glimmer_get_live_prefill_tps(glimmer_handle h) {
     return static_cast<glimmer::GlimmerEngine*>(h)->live_prefill_tps();
 }
 
+void glimmer_cancel(glimmer_handle h) {
+    if (h) static_cast<glimmer::GlimmerEngine*>(h)->request_cancel();
+}
+
+void glimmer_clear_cancel(glimmer_handle h) {
+    if (h) static_cast<glimmer::GlimmerEngine*>(h)->clear_cancel();
+}
+
 int glimmer_prefill_tokens_chunk(glimmer_handle h, const int* tokens, int n_tokens, int is_last) {
     if (!h || !tokens || n_tokens <= 0) return 0;
     std::vector<int> vec(tokens, tokens + n_tokens);

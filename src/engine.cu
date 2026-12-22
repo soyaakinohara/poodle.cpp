@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <climits>
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -265,6 +266,9 @@ void GlimmerEngine::shutdown() {
         if (h_argmax_i_[r]) { cudaFreeHost(h_argmax_i_[r]); h_argmax_i_[r] = nullptr; }
         if (h_argmax_v_[r]) { cudaFreeHost(h_argmax_v_[r]); h_argmax_v_[r] = nullptr; }
     }
+    snap_tokens_.clear();
+    active_checkpoints_.clear();
+    host_slots_.clear();
 }
 
 bool GlimmerEngine::init(const EngineConfig& cfg) {
@@ -502,8 +506,12 @@ bool GlimmerEngine::init(const EngineConfig& cfg) {
 }
 
 void GlimmerEngine::reset_kv() {
+    if (snap_tokens_.size() >= 1024 && cache_ram_budget_bytes_ > 0) {
+        evict_active_to_host();
+    }
     pos_ = 0;
     snap_tokens_.clear();
+    active_checkpoints_.clear();
     for (int r = 0; r < tp_size_; ++r) {
         CUDA_CHECK(cudaSetDevice(r));
         CUDA_CHECK(cudaMemsetAsync(gpus_[r].d_pos, 0, sizeof(int), gpus_[r].stream));
@@ -1160,12 +1168,249 @@ void GlimmerEngine::restore_prompt_snapshot() {
     }
 }
 
+size_t GlimmerEngine::total_cache_bytes() const {
+    size_t b = 0;
+    for (const auto& cp : active_checkpoints_) b += cp.mem_bytes();
+    for (const auto& s : host_slots_) b += s.mem_bytes();
+    return b;
+}
+
+void GlimmerEngine::enforce_cache_budget() {
+    if (cache_ram_budget_bytes_ == 0) {
+        active_checkpoints_.clear();
+        host_slots_.clear();
+        return;
+    }
+    while (host_slots_.size() > 4 || total_cache_bytes() > cache_ram_budget_bytes_) {
+        if (!host_slots_.empty()) {
+            auto it = std::min_element(host_slots_.begin(), host_slots_.end(),
+                [](const HostKVSlot& a, const HostKVSlot& b) { return a.last_used_seq < b.last_used_seq; });
+            host_slots_.erase(it);
+        } else if (active_checkpoints_.size() > 2) {
+            // Thin out densest interior checkpoint while preserving earliest (Turn 1 / SysPrompt) and latest
+            size_t best_idx = 1;
+            int min_span = INT_MAX;
+            for (size_t i = 1; i + 1 < active_checkpoints_.size(); ++i) {
+                int span = active_checkpoints_[i + 1].pos - active_checkpoints_[i - 1].pos;
+                if (span < min_span) { min_span = span; best_idx = i; }
+            }
+            active_checkpoints_.erase(active_checkpoints_.begin() + best_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+GlimmerEngine::SwaCheckpoint GlimmerEngine::capture_swa_checkpoint(int at_pos, bool full_ring) {
+    SwaCheckpoint cp;
+    cp.pos = at_pos;
+    int max_slots = full_ring ? SWA_RING_CAP : SWA_WINDOW;
+    cp.saved_slots = std::min(at_pos, max_slots);
+    if (cp.saved_slots <= 0) return cp;
+
+    int win_start  = at_pos - cp.saved_slots;
+    int s0         = win_start % SWA_RING_CAP;
+    int first_len  = std::min(cp.saved_slots, SWA_RING_CAP - s0);
+    int second_len = cp.saved_slots - first_len;
+
+    int n_swa = 0;
+    for (int il = 0; il < NUM_LAYERS; ++il) if (is_swa_layer(il)) ++n_swa;
+    const size_t head_bytes = (size_t)cp.saved_slots * HEAD_DIM * sizeof(half);
+    const size_t first_bytes = (size_t)first_len * HEAD_DIM * sizeof(half);
+    const size_t second_bytes = (size_t)second_len * HEAD_DIM * sizeof(half);
+    const size_t gpu_bytes = (size_t)n_swa * tp_kv_heads_ * head_bytes;
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        auto& g = gpus_[r];
+        cp.swa_k[r].resize(gpu_bytes);
+        cp.swa_v[r].resize(gpu_bytes);
+        uint8_t* dst_k = cp.swa_k[r].data();
+        uint8_t* dst_v = cp.swa_v[r].data();
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            if (!is_swa_layer(il)) continue;
+            // When full_ring==true (evicting after decode), read from swa_k_snap; during prefill read from k_cache
+            const half* src_k_base = full_ring ? g.swa_k_snap[il] : g.k_cache[il];
+            const half* src_v_base = full_ring ? g.swa_v_snap[il] : g.v_cache[il];
+            for (int kh = 0; kh < tp_kv_heads_; ++kh) {
+                const half* hk = src_k_base + (size_t)kh * SWA_RING_CAP * HEAD_DIM;
+                const half* hv = src_v_base + (size_t)kh * SWA_RING_CAP * HEAD_DIM;
+                CUDA_CHECK(cudaMemcpyAsync(dst_k, hk + (size_t)s0 * HEAD_DIM, first_bytes, cudaMemcpyDeviceToHost, g.stream));
+                CUDA_CHECK(cudaMemcpyAsync(dst_v, hv + (size_t)s0 * HEAD_DIM, first_bytes, cudaMemcpyDeviceToHost, g.stream));
+                if (second_len > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst_k + first_bytes, hk, second_bytes, cudaMemcpyDeviceToHost, g.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(dst_v + first_bytes, hv, second_bytes, cudaMemcpyDeviceToHost, g.stream));
+                }
+                dst_k += head_bytes;
+                dst_v += head_bytes;
+            }
+        }
+    }
+    if (df_.enabled) {
+        CUDA_CHECK(cudaSetDevice(0));
+        const size_t df_layer_bytes = (size_t)SWA_WINDOW * DF_KV_DIM * sizeof(half);
+        cp.df_k.resize((size_t)DF_NUM_LAYERS * df_layer_bytes);
+        cp.df_v.resize((size_t)DF_NUM_LAYERS * df_layer_bytes);
+        for (int il = 0; il < DF_NUM_LAYERS; ++il) {
+            const half* sk = full_ring ? df_.k_snap[il] : df_.k_cache[il];
+            const half* sv = full_ring ? df_.v_snap[il] : df_.v_cache[il];
+            CUDA_CHECK(cudaMemcpyAsync(cp.df_k.data() + (size_t)il * df_layer_bytes, sk, df_layer_bytes, cudaMemcpyDeviceToHost, gpus_[0].stream));
+            CUDA_CHECK(cudaMemcpyAsync(cp.df_v.data() + (size_t)il * df_layer_bytes, sv, df_layer_bytes, cudaMemcpyDeviceToHost, gpus_[0].stream));
+        }
+    }
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
+    }
+    return cp;
+}
+
+void GlimmerEngine::restore_swa_checkpoint(const SwaCheckpoint& cp) {
+    if (cp.saved_slots <= 0) return;
+    int win_start  = cp.pos - cp.saved_slots;
+    int s0         = win_start % SWA_RING_CAP;
+    int first_len  = std::min(cp.saved_slots, SWA_RING_CAP - s0);
+    int second_len = cp.saved_slots - first_len;
+
+    const size_t head_bytes   = (size_t)cp.saved_slots * HEAD_DIM * sizeof(half);
+    const size_t first_bytes  = (size_t)first_len * HEAD_DIM * sizeof(half);
+    const size_t second_bytes = (size_t)second_len * HEAD_DIM * sizeof(half);
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        auto& g = gpus_[r];
+        const uint8_t* src_k = cp.swa_k[r].data();
+        const uint8_t* src_v = cp.swa_v[r].data();
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            if (!is_swa_layer(il)) continue;
+            for (int kh = 0; kh < tp_kv_heads_; ++kh) {
+                half* hk = g.k_cache[il] + (size_t)kh * SWA_RING_CAP * HEAD_DIM;
+                half* hv = g.v_cache[il] + (size_t)kh * SWA_RING_CAP * HEAD_DIM;
+                CUDA_CHECK(cudaMemcpyAsync(hk + (size_t)s0 * HEAD_DIM, src_k, first_bytes, cudaMemcpyHostToDevice, g.stream));
+                CUDA_CHECK(cudaMemcpyAsync(hv + (size_t)s0 * HEAD_DIM, src_v, first_bytes, cudaMemcpyHostToDevice, g.stream));
+                if (second_len > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(hk, src_k + first_bytes, second_bytes, cudaMemcpyHostToDevice, g.stream));
+                    CUDA_CHECK(cudaMemcpyAsync(hv, src_v + first_bytes, second_bytes, cudaMemcpyHostToDevice, g.stream));
+                }
+                src_k += head_bytes;
+                src_v += head_bytes;
+            }
+        }
+    }
+    if (df_.enabled && !cp.df_k.empty()) {
+        CUDA_CHECK(cudaSetDevice(0));
+        const size_t df_layer_bytes = (size_t)SWA_WINDOW * DF_KV_DIM * sizeof(half);
+        for (int il = 0; il < DF_NUM_LAYERS; ++il) {
+            CUDA_CHECK(cudaMemcpyAsync(df_.k_cache[il], cp.df_k.data() + (size_t)il * df_layer_bytes, df_layer_bytes, cudaMemcpyHostToDevice, gpus_[0].stream));
+            CUDA_CHECK(cudaMemcpyAsync(df_.v_cache[il], cp.df_v.data() + (size_t)il * df_layer_bytes, df_layer_bytes, cudaMemcpyHostToDevice, gpus_[0].stream));
+        }
+    }
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
+    }
+}
+
+void GlimmerEngine::evict_active_to_host() {
+    int snap_n = (int)snap_tokens_.size();
+    if (snap_n < 1024 || cache_ram_budget_bytes_ == 0) return;
+
+    // Avoid storing duplicate identical token sequence
+    for (auto& s : host_slots_) {
+        if (s.tokens == snap_tokens_) {
+            s.last_used_seq = ++cache_seq_;
+            return;
+        }
+    }
+
+    HostKVSlot slot;
+    slot.tokens = snap_tokens_;
+    slot.last_used_seq = ++cache_seq_;
+
+    int n_glob = 0;
+    for (int il = 0; il < NUM_LAYERS; ++il) if (!is_swa_layer(il)) ++n_glob;
+    const size_t head_bytes = (size_t)snap_n * sizeof(KVBlockQ4);
+    const size_t gpu_bytes  = (size_t)n_glob * tp_kv_heads_ * head_bytes;
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        auto& g = gpus_[r];
+        slot.global_k[r].resize(gpu_bytes);
+        slot.global_v[r].resize(gpu_bytes);
+        uint8_t* dst_k = slot.global_k[r].data();
+        uint8_t* dst_v = slot.global_v[r].data();
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            if (is_swa_layer(il)) continue;
+            int cap = g.kv_cap[il];
+            for (int kh = 0; kh < tp_kv_heads_; ++kh) {
+                const KVBlockQ4* hk = reinterpret_cast<const KVBlockQ4*>(g.k_cache[il]) + (size_t)kh * cap;
+                const KVBlockQ4* hv = reinterpret_cast<const KVBlockQ4*>(g.v_cache[il]) + (size_t)kh * cap;
+                CUDA_CHECK(cudaMemcpyAsync(dst_k, hk, head_bytes, cudaMemcpyDeviceToHost, g.stream));
+                CUDA_CHECK(cudaMemcpyAsync(dst_v, hv, head_bytes, cudaMemcpyDeviceToHost, g.stream));
+                dst_k += head_bytes;
+                dst_v += head_bytes;
+            }
+        }
+    }
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
+    }
+
+    for (auto& cp : active_checkpoints_) {
+        if (cp.pos < snap_n) slot.checkpoints.push_back(std::move(cp));
+    }
+    slot.checkpoints.push_back(capture_swa_checkpoint(snap_n, /*full_ring=*/true));
+    host_slots_.push_back(std::move(slot));
+    enforce_cache_budget();
+}
+
+void GlimmerEngine::restore_host_slot(int slot_idx, int reuse_len, const SwaCheckpoint& cp) {
+    const auto& slot = host_slots_[slot_idx];
+    const size_t slot_n = slot.tokens.size();
+    const size_t stride_bytes = slot_n * sizeof(KVBlockQ4);
+    const size_t copy_bytes   = (size_t)reuse_len * sizeof(KVBlockQ4);
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        auto& g = gpus_[r];
+        const uint8_t* src_k = slot.global_k[r].data();
+        const uint8_t* src_v = slot.global_v[r].data();
+        for (int il = 0; il < NUM_LAYERS; ++il) {
+            if (is_swa_layer(il)) continue;
+            int cap = g.kv_cap[il];
+            for (int kh = 0; kh < tp_kv_heads_; ++kh) {
+                KVBlockQ4* hk = reinterpret_cast<KVBlockQ4*>(g.k_cache[il]) + (size_t)kh * cap;
+                KVBlockQ4* hv = reinterpret_cast<KVBlockQ4*>(g.v_cache[il]) + (size_t)kh * cap;
+                CUDA_CHECK(cudaMemcpyAsync(hk, src_k, copy_bytes, cudaMemcpyHostToDevice, g.stream));
+                CUDA_CHECK(cudaMemcpyAsync(hv, src_v, copy_bytes, cudaMemcpyHostToDevice, g.stream));
+                src_k += stride_bytes;
+                src_v += stride_bytes;
+            }
+        }
+    }
+    restore_swa_checkpoint(cp);
+    set_device_pos(reuse_len);
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(r));
+        CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
+    }
+}
+
 int GlimmerEngine::prefill(const std::vector<int>& tokens) {
     if (tokens.empty()) return 0;
     int n = (int)tokens.size();
     int chunk = cfg_.max_prefill_chunk;
     int inject_begin = std::max(0, n - SWA_WINDOW);
     for (int i = 0; i < n; i += chunk) {
+        if (is_cancelled()) {
+            live_prefill_tps_.store(0.0f, std::memory_order_relaxed);
+            if (pos_ > 0) {
+                save_prompt_snapshot();
+                snap_tokens_.assign(tokens.begin(), tokens.begin() + pos_);
+            }
+            return CANCELLED_TOKEN;
+        }
         int m = std::min(chunk, n - i);
         int chunk_start = pos_;
         bool is_last = (i + m == n);
@@ -1191,54 +1436,150 @@ int GlimmerEngine::prefill(const std::vector<int>& tokens) {
 int GlimmerEngine::prefill_cached(const std::vector<int>& tokens, int& out_cached_tokens) {
     out_cached_tokens = 0;
     if (tokens.empty()) return 0;
+    if (is_cancelled()) return CANCELLED_TOKEN;
     int n = (int)tokens.size();
     int snap_n = (int)snap_tokens_.size();
 
-    int lcp = 0;
-    int lim = std::min(n, snap_n);
-    while (lcp < lim && snap_tokens_[lcp] == tokens[lcp]) {
-        ++lcp;
-    }
-    int max_reuse = std::min(lcp, n - 1);
+    auto compute_lcp = [&](const std::vector<int>& ref) -> int {
+        int lim = std::min(n, (int)ref.size());
+        int lcp = 0;
+        while (lcp < lim && ref[lcp] == tokens[lcp]) ++lcp;
+        return std::min(lcp, n - 1);
+    };
 
-    int reuse = 0;
-    if (max_reuse > 0 && (max_reuse >= snap_n - 1 || snap_n <= SWA_WINDOW)) {
-        reuse = max_reuse;
+    enum CacheSrc { SRC_NONE = 0, SRC_ACTIVE_VRAM, SRC_ACTIVE_CP, SRC_HOST_SLOT };
+    CacheSrc best_src = SRC_NONE;
+    int best_reuse = 0;
+    int best_slot_idx = -1;
+    int best_cp_idx = -1;
+
+    // 1) Active GPU direct VRAM hit (supports up to SWA_RING_CAP - SWA_WINDOW = 2048 tokens rollback!)
+    int max_act = compute_lcp(snap_tokens_);
+    if (max_act > 0) {
+        int slack = (snap_n <= SWA_RING_CAP) ? snap_n : (SWA_RING_CAP - SWA_WINDOW);
+        int lo = std::max(1, snap_n - slack);
+        if (max_act >= lo) {
+            best_reuse = max_act;
+            best_src = SRC_ACTIVE_VRAM;
+        }
+        // 2) Active GPU intermediate checkpoints (for compaction / large truncation — zero Global KV copy!)
+        for (int ci = 0; ci < (int)active_checkpoints_.size(); ++ci) {
+            int r = active_checkpoints_[ci].max_valid_reuse(max_act);
+            if (r > best_reuse) {
+                best_reuse = r;
+                best_src = SRC_ACTIVE_CP;
+                best_cp_idx = ci;
+            }
+        }
     }
 
-    if (reuse > 0) {
+    // 3) Host-RAM Session Slots (survives interleaved compaction summarizer / title / subagent calls!)
+    for (int si = 0; si < (int)host_slots_.size(); ++si) {
+        int max_s = compute_lcp(host_slots_[si].tokens);
+        if (max_s <= 0) continue;
+        for (int ci = 0; ci < (int)host_slots_[si].checkpoints.size(); ++ci) {
+            int r = host_slots_[si].checkpoints[ci].max_valid_reuse(max_s);
+            int threshold = (best_src == SRC_HOST_SLOT) ? best_reuse : (best_reuse + 256);
+            if (r > threshold) {
+                best_reuse = r;
+                best_src = SRC_HOST_SLOT;
+                best_slot_idx = si;
+                best_cp_idx = ci;
+            }
+        }
+    }
+
+    int reuse = best_reuse;
+    if (best_src == SRC_ACTIVE_VRAM) {
         restore_prompt_snapshot();
         set_device_pos(reuse);
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(r));
             CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
         }
+        // Keep checkpoints <= reuse
+        active_checkpoints_.erase(
+            std::remove_if(active_checkpoints_.begin(), active_checkpoints_.end(),
+                [reuse](const SwaCheckpoint& c) { return c.pos > reuse; }),
+            active_checkpoints_.end());
+    } else if (best_src == SRC_ACTIVE_CP) {
+        restore_swa_checkpoint(active_checkpoints_[best_cp_idx]);
+        set_device_pos(reuse);
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(r));
+            CUDA_CHECK(cudaStreamSynchronize(gpus_[r].stream));
+        }
+        active_checkpoints_.erase(
+            std::remove_if(active_checkpoints_.begin(), active_checkpoints_.end(),
+                [reuse](const SwaCheckpoint& c) { return c.pos > reuse; }),
+            active_checkpoints_.end());
+    } else if (best_src == SRC_HOST_SLOT) {
+        // Extract target slot before evicting current active session so LRU cannot drop it
+        host_slots_[best_slot_idx].last_used_seq = ++cache_seq_;
+        HostKVSlot chosen = std::move(host_slots_[best_slot_idx]);
+        host_slots_.erase(host_slots_.begin() + best_slot_idx);
+        evict_active_to_host();
+        // Temporarily push chosen back at back() to call restore_host_slot cleanly
+        host_slots_.push_back(std::move(chosen));
+        int cur_idx = (int)host_slots_.size() - 1;
+        restore_host_slot(cur_idx, reuse, host_slots_[cur_idx].checkpoints[best_cp_idx]);
+        active_checkpoints_.clear();
+        for (const auto& cp : host_slots_[cur_idx].checkpoints) {
+            if (cp.pos <= reuse) active_checkpoints_.push_back(cp);
+        }
+        // If we reused the entire slot, remove duplicate from host_slots_; otherwise keep full slot for future turns
+        if (reuse >= (int)host_slots_[cur_idx].tokens.size() - 256) {
+            host_slots_.erase(host_slots_.begin() + cur_idx);
+        }
+        enforce_cache_budget();
     } else {
         reset_kv();
     }
 
     out_cached_tokens = reuse;
     int chunk = cfg_.max_prefill_chunk;
-    int inject_begin = std::max(reuse, n - SWA_WINDOW);
+    int last_cp_pos = active_checkpoints_.empty() ? 0 : active_checkpoints_.back().pos;
+    constexpr int CP_INTERVAL = 8192;
+
     for (int i = reuse; i < n; i += chunk) {
+        if (is_cancelled()) {
+            live_prefill_tps_.store(0.0f, std::memory_order_relaxed);
+            if (pos_ > 0) {
+                save_prompt_snapshot();
+                snap_tokens_.assign(tokens.begin(), tokens.begin() + pos_);
+            }
+            return CANCELLED_TOKEN;
+        }
         int m = std::min(chunk, n - i);
         int chunk_start = pos_;
         bool is_last = (i + m == n);
         auto ct0 = std::chrono::high_resolution_clock::now();
         forward_tokens(tokens.data() + i, m, is_last, false);
         if (df_.enabled) {
-            int ov_start = std::max(i, inject_begin);
-            int ov_end   = i + m;
-            if (ov_end > ov_start) {
-                df_inject(ov_end - ov_start, chunk_start + (ov_start - i), ov_start - i);
+            // Inject DFlash features whenever within SWA_WINDOW of prompt end OR upcoming checkpoint
+            bool near_end = (i + m > n - SWA_WINDOW);
+            bool near_cp  = (cache_ram_budget_bytes_ > 0) && ((pos_ - last_cp_pos) >= (CP_INTERVAL - SWA_WINDOW));
+            if (near_end || near_cp) {
+                df_inject(m, chunk_start, 0);
             }
         }
         double csec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - ct0).count();
         if (csec > 1e-6) live_prefill_tps_.store(float(m / csec), std::memory_order_relaxed);
+
+        // Save lightweight Host-RAM SWA checkpoint every 8K tokens so future compaction/truncation reuses prefix
+        if (!is_last && cache_ram_budget_bytes_ > 0 && (pos_ - last_cp_pos) >= CP_INTERVAL) {
+            active_checkpoints_.push_back(capture_swa_checkpoint(pos_, /*full_ring=*/false));
+            last_cp_pos = pos_;
+            enforce_cache_budget();
+        }
     }
     live_prefill_tps_.store(0.0f, std::memory_order_relaxed);
     save_prompt_snapshot();
     snap_tokens_ = tokens;
+    if (cache_ram_budget_bytes_ > 0 && n >= 2048 && (n - last_cp_pos) >= 2048) {
+        active_checkpoints_.push_back(capture_swa_checkpoint(n, /*full_ring=*/false));
+        enforce_cache_budget();
+    }
     if (tp_size_ == 1) return h_argmax_i_[0][0];
     return (h_argmax_v_[0][0] >= h_argmax_v_[1][0]) ? h_argmax_i_[0][0] : h_argmax_i_[1][0];
 }
@@ -1248,6 +1589,10 @@ int GlimmerEngine::prefill_tokens_chunk(const std::vector<int>& tokens, bool is_
     int n = (int)tokens.size();
     int chunk = cfg_.max_prefill_chunk;
     for (int i = 0; i < n; i += chunk) {
+        if (is_cancelled()) {
+            live_prefill_tps_.store(0.0f, std::memory_order_relaxed);
+            return CANCELLED_TOKEN;
+        }
         int m = std::min(chunk, n - i);
         int chunk_start = pos_;
         bool last_sub = is_last && (i + m == n);
@@ -1268,6 +1613,7 @@ int GlimmerEngine::prefill_tokens_chunk(const std::vector<int>& tokens, bool is_
 int GlimmerEngine::prefill_image(const float* rgb_hwc, int width, int height, bool is_last, int* out_n_tokens) {
     if (out_n_tokens) *out_n_tokens = 0;
     if (!vision_.enabled()) return 0;
+    if (is_cancelled()) return CANCELLED_TOKEN;
     std::vector<half> embd;
     int n_out = vision_.encode_image(rgb_hwc, width, height, embd);
     if (n_out <= 0) return 0;
@@ -1275,6 +1621,10 @@ int GlimmerEngine::prefill_image(const float* rgb_hwc, int width, int height, bo
 
     int chunk = cfg_.max_prefill_chunk;
     for (int i = 0; i < n_out; i += chunk) {
+        if (is_cancelled()) {
+            live_prefill_tps_.store(0.0f, std::memory_order_relaxed);
+            return CANCELLED_TOKEN;
+        }
         int m = std::min(chunk, n_out - i);
         int chunk_start = pos_;
         bool last_sub = is_last && (i + m == n_out);

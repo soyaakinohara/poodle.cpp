@@ -39,6 +39,8 @@ GLIMMER_API glimmer_handle glimmer_create_ex(
 
 GLIMMER_API int  glimmer_has_vision(glimmer_handle h);
 GLIMMER_API float glimmer_get_live_prefill_tps(glimmer_handle h);
+GLIMMER_API void glimmer_cancel(glimmer_handle h);
+GLIMMER_API void glimmer_clear_cancel(glimmer_handle h);
 GLIMMER_API int  glimmer_prefill_tokens_chunk(glimmer_handle h, const int* tokens, int n_tokens, int is_last);
 GLIMMER_API int  glimmer_prefill_image(glimmer_handle h, const float* rgb_hwc, int width, int height, int is_last, int* out_n_tokens);
 

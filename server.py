@@ -19,7 +19,9 @@ import json
 import math
 import os
 import re
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1274,6 +1276,21 @@ class GlimmerNativeEngine:
         ]
         lib.glimmer_sample_last_logits_ex.restype = ctypes.c_int
 
+        if hasattr(lib, "glimmer_cancel"):
+            lib.glimmer_cancel.argtypes = [ctypes.c_void_p]
+            lib.glimmer_cancel.restype = None
+        if hasattr(lib, "glimmer_clear_cancel"):
+            lib.glimmer_clear_cancel.argtypes = [ctypes.c_void_p]
+            lib.glimmer_clear_cancel.restype = None
+
+    def request_cancel(self) -> None:
+        if getattr(self, "handle", None) and hasattr(self.lib, "glimmer_cancel"):
+            self.lib.glimmer_cancel(self.handle)
+
+    def clear_cancel(self) -> None:
+        if getattr(self, "handle", None) and hasattr(self.lib, "glimmer_clear_cancel"):
+            self.lib.glimmer_clear_cancel(self.handle)
+
     def get_live_prefill_tps(self) -> float:
         if getattr(self, "handle", None) and hasattr(self.lib, "glimmer_get_live_prefill_tps"):
             return float(self.lib.glimmer_get_live_prefill_tps(self.handle))
@@ -1338,6 +1355,7 @@ class GlimmerNativeEngine:
         on_prefill_done: Optional[Callable[[float, float, int], None]] = None,
         on_decode_tokens: Optional[Callable[[int], None]] = None,
         on_done: Optional[Callable[[Dict[str, Any]], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Iterable[Dict[str, Any]]:
         """Yield token events and a final summary event with timings under the engine lock."""
         if not prompt_tokens and not mm_segments:
@@ -1353,8 +1371,26 @@ class GlimmerNativeEngine:
         dflash_active = self.dflash_enabled and use_dflash
 
         with self.lock:
+            if cancel_check and cancel_check():
+                yield {"type": "done", "finish_reason": "cancelled", "timings": {}}
+                return
+            self.clear_cancel()
             if on_state:
                 on_state("PREFILL")
+            prefill_done_evt = threading.Event()
+            watcher_thread: Optional[threading.Thread] = None
+            if cancel_check:
+                def _watch_disconnect() -> None:
+                    while not prefill_done_evt.wait(0.08):
+                        try:
+                            if cancel_check():
+                                self.request_cancel()
+                                return
+                        except Exception:
+                            self.request_cancel()
+                            return
+                watcher_thread = threading.Thread(target=_watch_disconnect, daemon=True)
+                watcher_thread.start()
             try:
                 t_prefill_wall_0 = time.time()
                 t_prefill_0 = time.perf_counter()
@@ -1362,49 +1398,61 @@ class GlimmerNativeEngine:
                 cache_n = 0
                 eval_n = total_prompt_n
 
-                if mm_segments:
-                    self.lib.glimmer_reset(self.handle)
-                    total_prompt_n = 0
-                    first_tok = 0
-                    for idx, (kind, payload) in enumerate(mm_segments):
-                        is_last_seg = 1 if idx == len(mm_segments) - 1 else 0
-                        if kind == "tokens":
-                            if not payload:
-                                continue
-                            c_tok = (ctypes.c_int * len(payload))(*payload)
-                            total_prompt_n += len(payload)
-                            first_tok = int(
-                                self.lib.glimmer_prefill_tokens_chunk(
-                                    self.handle, c_tok, len(payload), ctypes.c_int(is_last_seg)
+                try:
+                    if mm_segments:
+                        self.lib.glimmer_reset(self.handle)
+                        total_prompt_n = 0
+                        first_tok = 0
+                        for idx, (kind, payload) in enumerate(mm_segments):
+                            is_last_seg = 1 if idx == len(mm_segments) - 1 else 0
+                            if kind == "tokens":
+                                if not payload:
+                                    continue
+                                c_tok = (ctypes.c_int * len(payload))(*payload)
+                                total_prompt_n += len(payload)
+                                first_tok = int(
+                                    self.lib.glimmer_prefill_tokens_chunk(
+                                        self.handle, c_tok, len(payload), ctypes.c_int(is_last_seg)
+                                    )
                                 )
-                            )
-                        elif kind == "image":
-                            c_rgb, iw, ih = payload
-                            n_img_toks = ctypes.c_int(0)
-                            first_tok = int(
-                                self.lib.glimmer_prefill_image(
-                                    self.handle,
-                                    c_rgb,
-                                    ctypes.c_int(iw),
-                                    ctypes.c_int(ih),
-                                    ctypes.c_int(is_last_seg),
-                                    ctypes.byref(n_img_toks),
+                            elif kind == "image":
+                                c_rgb, iw, ih = payload
+                                n_img_toks = ctypes.c_int(0)
+                                first_tok = int(
+                                    self.lib.glimmer_prefill_image(
+                                        self.handle,
+                                        c_rgb,
+                                        ctypes.c_int(iw),
+                                        ctypes.c_int(ih),
+                                        ctypes.c_int(is_last_seg),
+                                        ctypes.byref(n_img_toks),
+                                    )
                                 )
+                                total_prompt_n += int(n_img_toks.value)
+                            if first_tok == -2:
+                                break
+                        eval_n = max(1, total_prompt_n)
+                        avail = self.max_ctx - total_prompt_n
+                        eff_max_tokens = max(1, min(max_tokens, max(avail, 1)))
+                    else:
+                        c_prompt = (ctypes.c_int * len(prompt_tokens))(*prompt_tokens)
+                        cached_c = ctypes.c_int(0)
+                        first_tok = int(
+                            self.lib.glimmer_prefill_cached(
+                                self.handle, c_prompt, len(prompt_tokens), ctypes.byref(cached_c)
                             )
-                            total_prompt_n += int(n_img_toks.value)
-                    eval_n = max(1, total_prompt_n)
-                    avail = self.max_ctx - total_prompt_n
-                    eff_max_tokens = max(1, min(max_tokens, max(avail, 1)))
-                else:
-                    c_prompt = (ctypes.c_int * len(prompt_tokens))(*prompt_tokens)
-                    cached_c = ctypes.c_int(0)
-                    first_tok = int(
-                        self.lib.glimmer_prefill_cached(
-                            self.handle, c_prompt, len(prompt_tokens), ctypes.byref(cached_c)
                         )
-                    )
-                    cache_n = int(cached_c.value)
-                    eval_n = max(1, len(prompt_tokens) - cache_n)
+                        cache_n = int(cached_c.value)
+                        eval_n = max(1, len(prompt_tokens) - cache_n)
+                finally:
+                    prefill_done_evt.set()
+                    if watcher_thread is not None:
+                        watcher_thread.join(timeout=0.5)
+
+                if first_tok == -2 or (cancel_check and cancel_check()):
+                    print("[poodle] Prefill cancelled by client disconnect (partial prefix preserved in cache).", flush=True)
+                    yield {"type": "done", "finish_reason": "cancelled", "timings": {}}
+                    return
 
                 if not greedy and not dflash_active:
                     first_tok = self._sample_last(
@@ -1466,6 +1514,9 @@ class GlimmerNativeEngine:
                 step_seed = seed
 
                 while len(generated) < eff_max_tokens:
+                    if cancel_check and cancel_check():
+                        finish_reason = "cancelled"
+                        break
                     anchor = generated[-1]
                     if dflash_active:
                         got = int(
@@ -1991,6 +2042,22 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _is_client_disconnected(self) -> bool:
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return True
+        try:
+            r, _, e = select.select([sock], [], [sock], 0.0)
+            if e:
+                return True
+            if r:
+                data = sock.recv(1, socket.MSG_PEEK)
+                if len(data) == 0:
+                    return True
+            return False
+        except (OSError, ValueError):
+            return True
+
     def _start_sse(self) -> None:
         self.send_response(200)
         self._send_cors_headers()
@@ -2169,6 +2236,7 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
             on_prefill_done=tel.record_prefill if tel else None,
             on_decode_tokens=tel.add_decode_tokens if tel else None,
             on_done=(lambda tim: tel.record_request("/v1/completions", tim)) if tel else None,
+            cancel_check=self._is_client_disconnected,
         )
 
         stop_strings = params["stop"]
@@ -2183,6 +2251,8 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
                     gen_ids.append(evt["token_id"])
                 else:
                     done_evt = evt
+            if done_evt.get("finish_reason") == "cancelled":
+                return
 
             text = self.ctx.tokenizer.decode(gen_ids, skip_special_tokens=True)
             text, hit_stop = _apply_stop_strings(text, stop_strings)
@@ -2285,8 +2355,13 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
                         pending = ""
                 else:
                     done_evt = evt
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
         finally:
             gen.close()
+
+        if done_evt.get("finish_reason") == "cancelled":
+            return
 
         if not hit_stop:
             tail = decoder.flush()
@@ -2421,6 +2496,7 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
             on_prefill_done=tel.record_prefill if tel else None,
             on_decode_tokens=tel.add_decode_tokens if tel else None,
             on_done=(lambda tim: tel.record_request("/v1/chat/completions", tim)) if tel else None,
+            cancel_check=self._is_client_disconnected,
         )
 
         stop_strings = params["stop"]
@@ -2433,6 +2509,8 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
                     gen_ids.append(evt["token_id"])
                 else:
                     done_evt = evt
+            if done_evt.get("finish_reason") == "cancelled":
+                return
 
             raw_out = self.ctx.tokenizer.decode(gen_ids, skip_special_tokens=False)
             parsed = parse_atem_assistant_output(raw_out, tool_param_types=tool_param_types)
@@ -2550,8 +2628,13 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
                         break
                 else:
                     done_evt = evt
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
         finally:
             gen.close()
+
+        if done_evt.get("finish_reason") == "cancelled":
+            return
 
         if not hit_stop:
             tail_txt = decoder.flush()

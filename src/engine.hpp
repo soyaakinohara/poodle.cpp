@@ -187,6 +187,11 @@ public:
     int  tp_size() const { return tp_size_; }
     float live_prefill_tps() const { return live_prefill_tps_.load(std::memory_order_relaxed); }
 
+    static constexpr int CANCELLED_TOKEN = -2;
+    void request_cancel() { cancel_requested_.store(true, std::memory_order_release); }
+    void clear_cancel()   { cancel_requested_.store(false, std::memory_order_release); }
+    bool is_cancelled() const { return cancel_requested_.load(std::memory_order_acquire); }
+
     // Copy last step's full 202,048 logits to host (for sampling / verification)
     void copy_last_logits_to_host(std::vector<float>& out_logits);
 
@@ -194,6 +199,44 @@ public:
     void set_cvec_dose(float dose) { cfg_.cvec_dose = dose; }
 
 private:
+    struct SwaCheckpoint {
+        int pos = 0;
+        int saved_slots = 0; // SWA_WINDOW (2048) for intermediate, SWA_RING_CAP (4096) for slot-end
+        std::vector<uint8_t> swa_k[TP_SIZE];
+        std::vector<uint8_t> swa_v[TP_SIZE];
+        std::vector<uint8_t> df_k;
+        std::vector<uint8_t> df_v;
+
+        size_t mem_bytes() const {
+            size_t b = df_k.size() + df_v.size();
+            for (int r = 0; r < TP_SIZE; ++r) b += swa_k[r].size() + swa_v[r].size();
+            return b;
+        }
+        int max_valid_reuse(int max_lcp) const {
+            if (pos <= 0 || max_lcp <= 0) return 0;
+            int slack = (pos <= saved_slots) ? pos : std::max(0, saved_slots - SWA_WINDOW);
+            int lo = std::max(1, pos - slack);
+            if (max_lcp >= pos) return pos;
+            if (max_lcp >= lo)  return max_lcp;
+            return 0;
+        }
+    };
+
+    struct HostKVSlot {
+        std::vector<int> tokens;
+        std::vector<uint8_t> global_k[TP_SIZE];
+        std::vector<uint8_t> global_v[TP_SIZE];
+        std::vector<SwaCheckpoint> checkpoints;
+        uint64_t last_used_seq = 0;
+
+        size_t mem_bytes() const {
+            size_t b = tokens.size() * sizeof(int);
+            for (int r = 0; r < TP_SIZE; ++r) b += global_k[r].size() + global_v[r].size();
+            for (const auto& cp : checkpoints) b += cp.mem_bytes();
+            return b;
+        }
+    };
+
     void forward_tokens(const int* h_tokens, int M, bool compute_logits, bool all_logits = false);
     void forward_embeddings(const half* h_embd, int M, bool compute_logits);
     void capture_decode_graph();
@@ -206,13 +249,24 @@ private:
     void set_device_pos(int new_pos);
     void save_prompt_snapshot();
     void restore_prompt_snapshot();
+    SwaCheckpoint capture_swa_checkpoint(int at_pos, bool full_ring);
+    void restore_swa_checkpoint(const SwaCheckpoint& cp);
+    void evict_active_to_host();
+    void restore_host_slot(int slot_idx, int reuse_len, const SwaCheckpoint& cp);
+    void enforce_cache_budget();
+    size_t total_cache_bytes() const;
     void dma_barrier();
 
     std::atomic<int> dma_bar_arrived_{0};
     std::atomic<int> dma_bar_gen_{0};
     std::atomic<float> live_prefill_tps_{0.0f};
+    std::atomic<bool> cancel_requested_{false};
 
     std::vector<int> snap_tokens_; // Exact token prefix stored in Global KV + SWA/DFlash snapshots
+    std::vector<SwaCheckpoint> active_checkpoints_;
+    std::vector<HostKVSlot> host_slots_;
+    uint64_t cache_seq_ = 0;
+    size_t cache_ram_budget_bytes_ = (size_t)4ULL * 1024ULL * 1024ULL * 1024ULL; // 4 GB default Host RAM cache budget
 
     double prof_draft_ms_  = 0.0;
     double prof_verify_ms_ = 0.0;
