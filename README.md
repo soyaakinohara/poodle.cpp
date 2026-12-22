@@ -89,21 +89,28 @@ Simulates a real autonomous coding agent (e.g. Hermes Agent) executing 7 consecu
 ## Quick Start
 
 ### Option 1: Prebuilt Windows Binaries (GitHub Releases)
-1. Download `poodle.cpp-v0.1.0-win64-blackwell.zip` from [Releases](../../releases) and extract `poodle_engine.dll` & `poodle_cli.exe` into `build/`.
-2. Install Python dependencies:
+1. Clone this repository:
+   ```bash
+   git clone https://github.com/soyaakinohara/poodle.cpp.git
+   cd poodle.cpp
+   ```
+2. Download `poodle.cpp-v0.1.0-win64-blackwell.zip` from [Releases](../../releases) and extract `poodle_engine.dll` & `poodle_cli.exe` into `build/`.
+3. Install Python dependencies:
    ```bash
    pip install -r requirements.txt
    ```
-3. Run the interactive CLI wizard & launcher:
+4. Run the interactive CLI wizard & launcher:
    ```bash
    start_poodle_server.bat
    # or: python poodle_launcher.py
    ```
-4. Open the WebUI Dashboard at `http://127.0.0.1:<port>/dashboard` and point your OpenAI client (Hermes Agent, OpenWebUI, etc.) to `http://127.0.0.1:<port>/v1`.
+5. Open the WebUI Dashboard at `http://127.0.0.1:<port>/dashboard` and point your OpenAI client (Hermes Agent, OpenWebUI, etc.) to `http://127.0.0.1:<port>/v1`.
 
 ### Option 2: Build from Source (Windows)
 Requires Visual Studio 2022/2026 (C++20) + CUDA Toolkit 12.8/13.x:
 ```cmd
+git clone https://github.com/soyaakinohara/poodle.cpp.git
+cd poodle.cpp
 build.cmd
 ```
 This builds `build\poodle_engine.dll` and `build\poodle_cli.exe` targeting `sm_120` (override with `build.cmd -DCMAKE_CUDA_ARCHITECTURES=100` for datacenter Blackwell).

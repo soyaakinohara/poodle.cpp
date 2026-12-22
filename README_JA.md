@@ -89,21 +89,28 @@ Hermes Agent 等の実運用を想定し、18K トークンのシステム＋ド
 ## クイックスタート
 
 ### 方法 1: ビルド済み Windows バイナリを使う（GitHub Releases）
-1. [Releases](../../releases) から `poodle.cpp-v0.1.0-win64-blackwell.zip` をダウンロードし、`poodle_engine.dll` と `poodle_cli.exe` を `build/` フォルダへ展開します。
-2. Python 依存パッケージをインストールします：
+1. このリポジトリをクローンします：
+   ```bash
+   git clone https://github.com/soyaakinohara/poodle.cpp.git
+   cd poodle.cpp
+   ```
+2. [Releases](../../releases) から `poodle.cpp-v0.1.0-win64-blackwell.zip` をダウンロードし、`poodle_engine.dll` と `poodle_cli.exe` を `build/` フォルダへ展開します。
+3. Python 依存パッケージをインストールします：
    ```bash
    pip install -r requirements.txt
    ```
-3. 対話式ウィザード＆ランチャーを起動します：
+4. 対話式ウィザード＆ランチャーを起動します：
    ```bash
    start_poodle_server.bat
    # または: python poodle_launcher.py
    ```
-4. ブラウザで `http://127.0.0.1:<port>/dashboard` を開き、Hermes Agent や OpenWebUI の OpenAI Base URL に `http://127.0.0.1:<port>/v1` を設定すれば完了です。
+5. ブラウザで `http://127.0.0.1:<port>/dashboard` を開き、Hermes Agent や OpenWebUI の OpenAI Base URL に `http://127.0.0.1:<port>/v1` を設定すれば完了です。
 
 ### 方法 2: ソースコードからビルドする（Windows）
 Visual Studio 2022/2026（C++20）と CUDA Toolkit 12.8/13.x が必要です：
 ```cmd
+git clone https://github.com/soyaakinohara/poodle.cpp.git
+cd poodle.cpp
 build.cmd
 ```
 `build\poodle_engine.dll` と `build\poodle_cli.exe` が `sm_120` 向けにビルドされます（データセンター Blackwell 向けは `build.cmd -DCMAKE_CUDA_ARCHITECTURES=100`）。
