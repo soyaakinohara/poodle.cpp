@@ -2189,17 +2189,6 @@ class GlimmerHTTPHandler(http.server.BaseHTTPRequestHandler):
             if echo and prompt_str:
                 text = prompt_str + text
             finish_reason = "stop" if hit_stop else done_evt.get("finish_reason", "length")
-            if tel:
-                tel.set_last_debug(
-                    {
-                        "stream": False,
-                        "finish_reason": finish_reason,
-                        "n_tools_offered": len(tools) if isinstance(tools, list) else 0,
-                        "n_tool_calls": len(parsed["tool_calls"]),
-                        "tool_names": [tc["function"]["name"] for tc in parsed["tool_calls"]],
-                        "raw_out": raw_out[-1200:],
-                    }
-                )
             timings = done_evt.get("timings", {})
             usage = {
                 "prompt_tokens": timings.get("prompt_n", len(prompt_tokens)),
