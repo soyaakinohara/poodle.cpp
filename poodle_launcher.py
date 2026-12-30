@@ -176,15 +176,23 @@ def run_wizard(
             break
         print(f"    [!] File not found: {p}")
 
-    # 2. Tokenizer directory (auto-detected)
-    auto_tok = base.get("tokenizer_dir") or _auto_find_tokenizer_dir(model_path)
+    # 2. Optional Tokenizer directory (leave blank to read directly from GGUF)
+    auto_tok = base.get("tokenizer_dir") if existing is not None else _auto_find_tokenizer_dir(model_path)
     while True:
-        hint = f" [{auto_tok}]" if auto_tok else ""
-        raw = input(f"  2) Tokenizer directory (containing tokenizer.json){hint}: ").strip()
-        p = clean_user_path(raw) if raw else auto_tok
+        hint = f" [{auto_tok}]" if auto_tok else " [from GGUF]"
+        raw = input(f"  2) Tokenizer directory (optional; Enter = read from GGUF, '-' = clear){hint}: ").strip()
+        if raw == "-":
+            tokenizer_dir = ""
+            print("    -> OK: reading tokenizer directly from GGUF")
+            break
+        p = clean_user_path(raw) if raw else (auto_tok or "")
+        if not p:
+            tokenizer_dir = ""
+            print("    -> OK: reading tokenizer directly from GGUF")
+            break
         if os.path.isfile(p) and Path(p).name == "tokenizer.json":
             p = str(Path(p).parent)
-        if p and os.path.isfile(os.path.join(p, "tokenizer.json")):
+        if os.path.isfile(os.path.join(p, "tokenizer.json")):
             print(f"    -> OK: {p}")
             tokenizer_dir = p
             break
@@ -317,7 +325,6 @@ def launch_preset(name: str, cfg: Dict[str, Any]) -> int:
         "--host", str(cfg.get("host", "127.0.0.1")),
         "--port", str(cfg.get("port", 47832)),
         "--model", cfg["model"],
-        "--tokenizer-dir", cfg["tokenizer_dir"],
         "--tp", str(cfg.get("tp_size", 2)),
         "--ctx", str(cfg.get("ctx", 524288)),
         "--reasoning-effort", str(cfg.get("reasoning_effort", "high")),
@@ -328,6 +335,8 @@ def launch_preset(name: str, cfg: Dict[str, Any]) -> int:
         "--repeat-penalty", str(cfg.get("repeat_penalty", 1.0)),
         "--max-tokens", str(cfg.get("max_tokens", 4096)),
     ]
+    if cfg.get("tokenizer_dir"):
+        cmd += ["--tokenizer-dir", cfg["tokenizer_dir"]]
     if cfg.get("temperature") is not None:
         cmd += ["--temperature", str(cfg["temperature"])]
     if cfg.get("dflash"):

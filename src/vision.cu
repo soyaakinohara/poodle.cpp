@@ -45,6 +45,17 @@ static __nv_bfloat16* upload_as_bf16(const TensorInfo& t) {
         const half* src = reinterpret_cast<const half*>(t.data);
         for (size_t i = 0; i < n; ++i) tmp[i] = __float2bfloat16(__half2float(src[i]));
         cudaMemcpy(d_ptr, tmp.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+    } else if (t.type == GGMLType::Q8_0) {
+        std::vector<__nv_bfloat16> tmp(n);
+        size_t nb = n / 32;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* bp = t.data + b * 34;
+            half dh; std::memcpy(&dh, bp, 2);
+            float d = __half2float(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            for (int j = 0; j < 32; ++j) tmp[b * 32 + j] = __float2bfloat16(float(qs[j]) * d);
+        }
+        cudaMemcpy(d_ptr, tmp.data(), n * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
     }
     return d_ptr;
 }
@@ -63,6 +74,15 @@ static std::vector<float> read_tensor_f32_vis(const TensorInfo& t) {
     } else if (t.type == GGMLType::F16) {
         const half* src = reinterpret_cast<const half*>(t.data);
         for (size_t i = 0; i < n; ++i) tmp[i] = __half2float(src[i]);
+    } else if (t.type == GGMLType::Q8_0) {
+        size_t nb = n / 32;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* bp = t.data + b * 34;
+            half dh; std::memcpy(&dh, bp, 2);
+            float d = __half2float(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            for (int j = 0; j < 32; ++j) tmp[b * 32 + j] = float(qs[j]) * d;
+        }
     }
     return tmp;
 }

@@ -119,11 +119,18 @@ size_t ggml_row_bytes(GGMLType type, size_t k) {
         case GGMLType::F32:  return k * 4;
         case GGMLType::F16:  return k * 2;
         case GGMLType::BF16: return k * 2;
-        case GGMLType::Q4_0: return (k / 32) * 18;
-        case GGMLType::Q8_0: return (k / 32) * 34;
-        case GGMLType::Q4_K: return (k / QK_K) * sizeof(block_q4_K);
-        case GGMLType::Q5_K: return (k / QK_K) * 176;
-        case GGMLType::Q6_K: return (k / QK_K) * 210;
+        case GGMLType::Q4_0:   return (k / 32) * 18;
+        case GGMLType::Q4_1:   return (k / 32) * 20;
+        case GGMLType::Q5_0:   return (k / 32) * 22;
+        case GGMLType::Q5_1:   return (k / 32) * 24;
+        case GGMLType::Q8_0:   return (k / 32) * 34;
+        case GGMLType::Q2_K:   return (k / QK_K) * 84;
+        case GGMLType::Q3_K:   return (k / QK_K) * 110;
+        case GGMLType::Q4_K:   return (k / QK_K) * sizeof(block_q4_K);
+        case GGMLType::Q5_K:   return (k / QK_K) * 176;
+        case GGMLType::Q6_K:   return (k / QK_K) * 210;
+        case GGMLType::IQ4_NL: return (k / 32) * 18;
+        case GGMLType::IQ4_XS: return (k / QK_K) * 136;
         default:
             throw std::runtime_error("Unsupported GGMLType for dequantization: " + std::to_string((uint32_t)type));
     }
@@ -158,6 +165,155 @@ void dequantize_row_to_f32(const uint8_t* src, GGMLType type, size_t k, float* d
                 for (int j = 0; j < 16; ++j) {
                     y[j]      = (float((qs[j] & 0x0F)) - 8.0f) * d;
                     y[j + 16] = (float((qs[j] >> 4))   - 8.0f) * d;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q4_1: {
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 20;
+                uint16_t dh, mh; std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2);
+                float d = f16_bits_to_f32(dh), m = f16_bits_to_f32(mh);
+                const uint8_t* qs = bp + 4;
+                float* y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    y[j]      = float(qs[j] & 0x0F) * d + m;
+                    y[j + 16] = float(qs[j] >> 4)   * d + m;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q5_0: {
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 22;
+                uint16_t dh; std::memcpy(&dh, bp, 2);
+                uint32_t qh; std::memcpy(&qh, bp + 2, 4);
+                float d = f16_bits_to_f32(dh);
+                const uint8_t* qs = bp + 6;
+                float* y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    int xh0 = ((qh >> j)        & 1) << 4;
+                    int xh1 = ((qh >> (j + 16)) & 1) << 4;
+                    y[j]      = float(((qs[j] & 0x0F) | xh0) - 16) * d;
+                    y[j + 16] = float(((qs[j] >> 4)   | xh1) - 16) * d;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q5_1: {
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 24;
+                uint16_t dh, mh; std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2);
+                uint32_t qh; std::memcpy(&qh, bp + 4, 4);
+                float d = f16_bits_to_f32(dh), m = f16_bits_to_f32(mh);
+                const uint8_t* qs = bp + 8;
+                float* y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    int xh0 = ((qh >> j)        & 1) << 4;
+                    int xh1 = ((qh >> (j + 16)) & 1) << 4;
+                    y[j]      = float((qs[j] & 0x0F) | xh0) * d + m;
+                    y[j + 16] = float((qs[j] >> 4)   | xh1) * d + m;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q2_K: {
+            size_t nb = k / QK_K;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 84;
+                const uint8_t* scales = bp + 0;
+                const uint8_t* q      = bp + 16;
+                uint16_t dh, dmh; std::memcpy(&dh, bp + 80, 2); std::memcpy(&dmh, bp + 82, 2);
+                float d = f16_bits_to_f32(dh), dmin = f16_bits_to_f32(dmh);
+                float* y = dst + b * QK_K;
+                int is = 0;
+                for (int n = 0; n < QK_K; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        uint8_t sc = scales[is++];
+                        float dl = d * float(sc & 0xF), ml = dmin * float(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * float((int8_t)((q[l] >> shift) & 3)) - ml;
+                        sc = scales[is++];
+                        dl = d * float(sc & 0xF); ml = dmin * float(sc >> 4);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * float((int8_t)((q[l + 16] >> shift) & 3)) - ml;
+                        shift += 2;
+                    }
+                    q += 32;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q3_K: {
+            size_t nb = k / QK_K;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 110;
+                const uint8_t* hm  = bp + 0;
+                const uint8_t* q   = bp + 32;
+                uint32_t aux[4];
+                std::memcpy(aux, bp + 96, 12);
+                uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+                aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+                aux[0] = (aux[0] & 0x0f0f0f0fu)        | (((tmp >> 0) & 0x03030303u) << 4);
+                aux[1] = (aux[1] & 0x0f0f0f0fu)        | (((tmp >> 2) & 0x03030303u) << 4);
+                const int8_t* scales = reinterpret_cast<const int8_t*>(aux);
+                uint16_t dh; std::memcpy(&dh, bp + 108, 2);
+                float d_all = f16_bits_to_f32(dh);
+                float* y = dst + b * QK_K;
+                int is = 0;
+                uint8_t m = 1;
+                for (int n = 0; n < QK_K; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        float dl = d_all * float(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * float((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                        dl = d_all * float(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) *y++ = dl * float((int8_t)((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                        shift += 2;
+                        m <<= 1;
+                    }
+                    q += 32;
+                }
+            }
+            return;
+        }
+        case GGMLType::IQ4_NL: {
+            static constexpr int8_t kvals[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 18;
+                uint16_t dh; std::memcpy(&dh, bp, 2);
+                float d = f16_bits_to_f32(dh);
+                const uint8_t* qs = bp + 2;
+                float* y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    y[j]      = d * float(kvals[qs[j] & 0x0F]);
+                    y[j + 16] = d * float(kvals[qs[j] >> 4]);
+                }
+            }
+            return;
+        }
+        case GGMLType::IQ4_XS: {
+            static constexpr int8_t kvals[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            size_t nb = k / QK_K;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 136;
+                uint16_t dh, sh; std::memcpy(&dh, bp, 2); std::memcpy(&sh, bp + 2, 2);
+                const uint8_t* sl = bp + 4;
+                const uint8_t* qs = bp + 8;
+                float d = f16_bits_to_f32(dh);
+                float* y = dst + b * QK_K;
+                for (int ib = 0; ib < 8; ++ib) {
+                    int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4);
+                    float dl = d * float(ls - 32);
+                    const uint8_t* q = qs + ib * 16;
+                    for (int j = 0; j < 16; ++j) {
+                        y[ib * 32 + j]      = dl * float(kvals[q[j] & 0x0F]);
+                        y[ib * 32 + j + 16] = dl * float(kvals[q[j] >> 4]);
+                    }
                 }
             }
             return;

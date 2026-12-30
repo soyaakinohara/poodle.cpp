@@ -18,10 +18,12 @@ enum class GGMLType : uint32_t {
     Q2_K = 10,
     Q3_K = 11,
     Q4_K = 12,
-    Q5_K = 13,
-    Q6_K = 14,
-    Q8_K = 15,
-    BF16 = 30,
+    Q5_K   = 13,
+    Q6_K   = 14,
+    Q8_K   = 15,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
+    BF16   = 30,
 };
 
 struct TensorInfo {

@@ -22,6 +22,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -95,11 +96,14 @@ def _bytes_to_unicode() -> Dict[int, str]:
 
 
 class PurePythonGlimmerTokenizer:
-    """Zero-dependency fallback tokenizer reading HuggingFace tokenizer.json."""
+    """Zero-dependency fallback tokenizer reading HuggingFace tokenizer.json or in-memory dict."""
 
-    def __init__(self, tokenizer_json_path: str) -> None:
-        with open(tokenizer_json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+    def __init__(self, tokenizer_json_or_dict: Any) -> None:
+        if isinstance(tokenizer_json_or_dict, dict):
+            data = tokenizer_json_or_dict
+        else:
+            with open(tokenizer_json_or_dict, "r", encoding="utf-8") as f:
+                data = json.load(f)
 
         self.vocab: Dict[str, int] = data["model"]["vocab"]
         self.id_to_token: Dict[int, str] = {idx: tok for tok, idx in self.vocab.items()}
@@ -287,28 +291,223 @@ class PurePythonGlimmerTokenizer:
         return "".join(out_parts)
 
 
+_LLAMA4_PRETOKENIZER_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
+def _extract_gguf_tokenizer_and_template(gguf_path: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Read tokenizer.ggml.* & tokenizer.chat_template directly from a GGUF file header."""
+    wanted = {
+        "tokenizer.ggml.tokens",
+        "tokenizer.ggml.token_type",
+        "tokenizer.ggml.merges",
+        "tokenizer.ggml.bos_token_id",
+        "tokenizer.ggml.add_bos_token",
+        "tokenizer.chat_template",
+    }
+
+    def read_str(f: Any) -> str:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return f.read(n).decode("utf-8", errors="replace")
+
+    def skip_val(f: Any, vt: int) -> None:
+        if vt in (0, 1, 7):
+            f.seek(1, 1)
+        elif vt in (2, 3):
+            f.seek(2, 1)
+        elif vt in (4, 5, 6):
+            f.seek(4, 1)
+        elif vt in (10, 11, 12):
+            f.seek(8, 1)
+        elif vt == 8:
+            n = struct.unpack("<Q", f.read(8))[0]
+            f.seek(n, 1)
+        elif vt == 9:
+            et, cnt = struct.unpack("<IQ", f.read(12))
+            if et in (0, 1, 7):
+                f.seek(cnt, 1)
+            elif et in (2, 3):
+                f.seek(cnt * 2, 1)
+            elif et in (4, 5, 6):
+                f.seek(cnt * 4, 1)
+            elif et in (10, 11, 12):
+                f.seek(cnt * 8, 1)
+            else:
+                for _ in range(cnt):
+                    skip_val(f, et)
+
+    def read_val(f: Any, vt: int) -> Any:
+        if vt == 0: return struct.unpack("<B", f.read(1))[0]
+        if vt == 1: return struct.unpack("<b", f.read(1))[0]
+        if vt == 2: return struct.unpack("<H", f.read(2))[0]
+        if vt == 3: return struct.unpack("<h", f.read(2))[0]
+        if vt == 4: return struct.unpack("<I", f.read(4))[0]
+        if vt == 5: return struct.unpack("<i", f.read(4))[0]
+        if vt == 6: return struct.unpack("<f", f.read(4))[0]
+        if vt == 7: return bool(struct.unpack("<B", f.read(1))[0])
+        if vt == 8: return read_str(f)
+        if vt == 10: return struct.unpack("<Q", f.read(8))[0]
+        if vt == 11: return struct.unpack("<q", f.read(8))[0]
+        if vt == 12: return struct.unpack("<d", f.read(8))[0]
+        if vt == 9:
+            et, cnt = struct.unpack("<IQ", f.read(12))
+            if et == 8:
+                return [read_str(f) for _ in range(cnt)]
+            if et == 5:
+                return list(struct.unpack(f"<{cnt}i", f.read(cnt * 4)))
+            if et == 4:
+                return list(struct.unpack(f"<{cnt}I", f.read(cnt * 4)))
+            return [read_val(f, et) for _ in range(cnt)]
+        raise ValueError(f"Unsupported GGUF metadata type: {vt}")
+
+    meta: Dict[str, Any] = {}
+    with open(gguf_path, "rb") as f:
+        magic = f.read(4)
+        if magic != b"GGUF":
+            raise ValueError(f"Not a valid GGUF file: {gguf_path}")
+        _ver, _n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+        for _ in range(n_kv):
+            key = read_str(f)
+            vt = struct.unpack("<I", f.read(4))[0]
+            if key in wanted:
+                meta[key] = read_val(f, vt)
+                if len(meta) == len(wanted):
+                    break
+            else:
+                skip_val(f, vt)
+
+    tokens = meta.get("tokenizer.ggml.tokens")
+    if not tokens:
+        raise ValueError(f"GGUF file does not contain tokenizer.ggml.tokens: {gguf_path}")
+    token_types = meta.get("tokenizer.ggml.token_type") or [1] * len(tokens)
+    merges = meta.get("tokenizer.ggml.merges") or []
+    bos_id = int(meta.get("tokenizer.ggml.bos_token_id", BOS_TOKEN_ID))
+    add_bos = bool(meta.get("tokenizer.ggml.add_bos_token", True))
+    bos_str = tokens[bos_id] if 0 <= bos_id < len(tokens) else BOS_TOKEN_STR
+
+    vocab: Dict[str, int] = {}
+    added_tokens: List[Dict[str, Any]] = []
+    for idx, (tok, tt) in enumerate(zip(tokens, token_types)):
+        if tt == 3:  # GGML_TOKEN_TYPE_CONTROL -> special added token
+            added_tokens.append({
+                "id": idx,
+                "content": tok,
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": True,
+            })
+        else:
+            vocab[tok] = idx
+
+    post_processor: Any = None
+    if add_bos:
+        post_processor = {
+            "type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": bos_str, "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [
+                {"SpecialToken": {"id": bos_str, "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": bos_str, "type_id": 1}},
+                {"Sequence": {"id": "B", "type_id": 1}},
+            ],
+            "special_tokens": {bos_str: {"id": bos_str, "ids": [bos_id], "tokens": [bos_str]}},
+        }
+
+    tok_dict: Dict[str, Any] = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": added_tokens,
+        "normalizer": None,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": _LLAMA4_PRETOKENIZER_REGEX},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        },
+        "post_processor": post_processor,
+        "decoder": {
+            "type": "ByteLevel",
+            "add_prefix_space": True,
+            "trim_offsets": True,
+            "use_regex": True,
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": True,
+            "vocab": vocab,
+            "merges": merges,
+        },
+    }
+    return tok_dict, meta.get("tokenizer.chat_template")
+
+
 class GlimmerTokenizer:
-    """Unified wrapper using `tokenizers.Tokenizer` when installed, else PurePython fallback."""
+    """Unified wrapper using `tokenizers.Tokenizer` when installed, else PurePython fallback.
+    Supports loading from a directory with tokenizer.json OR directly from a GGUF file!
+    """
 
-    def __init__(self, tokenizer_dir: str) -> None:
-        tok_path = os.path.join(tokenizer_dir, "tokenizer.json")
-        if not os.path.isfile(tok_path):
-            raise FileNotFoundError(f"tokenizer.json not found at {tok_path}")
-
+    def __init__(self, tokenizer_dir: str = "", gguf_path: str = "") -> None:
         self.backend_name = "pure-python"
+        self.gguf_chat_template: Optional[str] = None
         self._rust_tok = None
         self._py_tok = None
 
-        try:
-            from tokenizers import Tokenizer  # type: ignore
+        tok_path = os.path.join(tokenizer_dir, "tokenizer.json") if tokenizer_dir else ""
+        if tok_path and os.path.isfile(tok_path):
+            try:
+                from tokenizers import Tokenizer  # type: ignore
 
-            tok = Tokenizer.from_file(tok_path)
-            if not hasattr(tok, "encode") and hasattr(tok, "compile"):
-                tok = tok.compile()
-            self._rust_tok = tok
-            self.backend_name = "tokenizers"
-        except ImportError:
-            self._py_tok = PurePythonGlimmerTokenizer(tok_path)
+                tok = Tokenizer.from_file(tok_path)
+                if not hasattr(tok, "encode") and hasattr(tok, "compile"):
+                    tok = tok.compile()
+                self._rust_tok = tok
+                self.backend_name = "tokenizers"
+            except ImportError:
+                self._py_tok = PurePythonGlimmerTokenizer(tok_path)
+            return
+
+        if gguf_path and os.path.isfile(gguf_path):
+            tok_dict, chat_tpl = _extract_gguf_tokenizer_and_template(gguf_path)
+            self.gguf_chat_template = chat_tpl
+            try:
+                from tokenizers import Tokenizer  # type: ignore
+
+                tok = Tokenizer.from_str(json.dumps(tok_dict))
+                if not hasattr(tok, "encode") and hasattr(tok, "compile"):
+                    tok = tok.compile()
+                self._rust_tok = tok
+                self.backend_name = "tokenizers(gguf)"
+            except ImportError:
+                self._py_tok = PurePythonGlimmerTokenizer(tok_dict)
+                self.backend_name = "pure-python(gguf)"
+            return
+
+        raise FileNotFoundError(
+            f"Neither tokenizer.json ({tok_path}) nor GGUF model ({gguf_path}) could be loaded."
+        )
 
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
         if self._rust_tok is not None:
@@ -378,19 +577,27 @@ def _normalize_messages_for_template(messages: List[Dict[str, Any]]) -> List[Dic
 
 
 class ChatFormatter:
-    """Renders OpenAI chat requests using chat_template.jinja (with pure-Python ATEM fallback)."""
+    """Renders OpenAI chat requests using chat_template.jinja or GGUF chat_template (with pure-Python ATEM fallback)."""
 
-    def __init__(self, tokenizer_dir: str) -> None:
-        tpl_path = os.path.join(tokenizer_dir, "chat_template.jinja")
+    def __init__(self, tokenizer_dir: str = "", template_str: Optional[str] = None) -> None:
+        tpl_path = os.path.join(tokenizer_dir, "chat_template.jinja") if tokenizer_dir else ""
         self._jinja_tpl = None
         self.backend_name = "pure-python-atem"
 
-        if os.path.isfile(tpl_path):
+        src: Optional[str] = None
+        src_origin = ""
+        if tpl_path and os.path.isfile(tpl_path):
+            with open(tpl_path, "r", encoding="utf-8") as f:
+                src = f.read()
+            src_origin = "jinja2"
+        elif template_str:
+            src = template_str
+            src_origin = "jinja2(gguf)"
+
+        if src:
             try:
                 import jinja2  # type: ignore
 
-                with open(tpl_path, "r", encoding="utf-8") as f:
-                    src = f.read()
                 # Strip HuggingFace-specific {% generation %} / {% endgeneration %} tags
                 src_clean = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", src)
                 env = jinja2.Environment(
@@ -401,7 +608,7 @@ class ChatFormatter:
                 env.globals["raise_exception"] = self._raise_exception
                 env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
                 self._jinja_tpl = env.from_string(src_clean)
-                self.backend_name = "jinja2"
+                self.backend_name = src_origin
             except ImportError:
                 self._jinja_tpl = None
 
@@ -2772,14 +2979,17 @@ def main() -> None:
         raise SystemExit(1)
 
     tok_dir = args.tokenizer_dir or _auto_detect_tokenizer_dir(args.model)
-    if not tok_dir or not os.path.isfile(os.path.join(tok_dir, "tokenizer.json")):
-        sys.stderr.write("Error: --tokenizer-dir containing tokenizer.json is required.\n")
-        raise SystemExit(1)
+    has_tok_file = bool(tok_dir and os.path.isfile(os.path.join(tok_dir, "tokenizer.json")))
 
     t0 = time.perf_counter()
-    print(f"[server] Loading tokenizer & chat template from {tok_dir}...")
-    tokenizer = GlimmerTokenizer(tok_dir)
-    formatter = ChatFormatter(tok_dir)
+    if has_tok_file:
+        print(f"[server] Loading tokenizer & chat template from {tok_dir}...")
+        tokenizer = GlimmerTokenizer(tokenizer_dir=tok_dir)
+        formatter = ChatFormatter(tokenizer_dir=tok_dir)
+    else:
+        print(f"[server] Loading tokenizer & chat template directly from GGUF ({os.path.basename(args.model)})...")
+        tokenizer = GlimmerTokenizer(gguf_path=args.model)
+        formatter = ChatFormatter(template_str=tokenizer.gguf_chat_template)
     print(
         f"[server] Tokenizer={tokenizer.backend_name}, Formatter={formatter.backend_name} "
         f"({time.perf_counter() - t0:.2f}s)"
