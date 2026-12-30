@@ -49,7 +49,7 @@ static __nv_bfloat16* upload_as_bf16(const TensorInfo& t) {
     return d_ptr;
 }
 
-static float* upload_f32_vis(const TensorInfo& t) {
+static std::vector<float> read_tensor_f32_vis(const TensorInfo& t) {
     size_t n = tensor_nelements(t);
     std::vector<float> tmp(n);
     if (t.type == GGMLType::F32) {
@@ -64,9 +64,14 @@ static float* upload_f32_vis(const TensorInfo& t) {
         const half* src = reinterpret_cast<const half*>(t.data);
         for (size_t i = 0; i < n; ++i) tmp[i] = __half2float(src[i]);
     }
+    return tmp;
+}
+
+static float* upload_f32_vis(const TensorInfo& t) {
+    std::vector<float> tmp = read_tensor_f32_vis(t);
     float* d_ptr = nullptr;
-    cudaMalloc(&d_ptr, n * sizeof(float));
-    cudaMemcpy(d_ptr, tmp.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMalloc(&d_ptr, tmp.size() * sizeof(float));
+    cudaMemcpy(d_ptr, tmp.data(), tmp.size() * sizeof(float), cudaMemcpyHostToDevice);
     return d_ptr;
 }
 
@@ -332,20 +337,19 @@ bool VisionEncoder::init(const std::string& mmproj_path, int device_id) {
     // 1. Patch embedding: sum patch_embd.weight + patch_embd.weight.1 (exact pt=2 temporal Conv3d for still image)
     const auto& tw0 = gguf.require_tensor("v.patch_embd.weight");
     const TensorInfo* tw1 = gguf.get_tensor("v.patch_embd.weight.1");
-    size_t patch_elems = tensor_nelements(tw0);
+    std::vector<float> p0 = read_tensor_f32_vis(tw0);
+    std::vector<float> p1 = (tw1 && tensor_nelements(*tw1) == p0.size()) ? read_tensor_f32_vis(*tw1) : std::vector<float>();
+    size_t patch_elems = p0.size();
     std::vector<__nv_bfloat16> h_pw(patch_elems);
-    const float* p0 = reinterpret_cast<const float*>(tw0.data);
-    const float* p1 = (tw1 && tensor_nelements(*tw1) == patch_elems) ? reinterpret_cast<const float*>(tw1->data) : nullptr;
     for (size_t i = 0; i < patch_elems; ++i) {
-        h_pw[i] = __float2bfloat16(p0[i] + (p1 ? p1[i] : 0.0f));
+        h_pw[i] = __float2bfloat16(p0[i] + (p1.empty() ? 0.0f : p1[i]));
     }
     VIS_CUDA_CHECK(cudaMalloc(&patch_w_, patch_elems * sizeof(__nv_bfloat16)));
     VIS_CUDA_CHECK(cudaMemcpy(patch_w_, h_pw.data(), patch_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
     // 2. Learned 32x32 position embeddings on host
     const auto& tpos = gguf.require_tensor("v.position_embd.weight");
-    h_pos_embd_.resize(tensor_nelements(tpos));
-    std::memcpy(h_pos_embd_.data(), tpos.data, tpos.nbytes);
+    h_pos_embd_ = read_tensor_f32_vis(tpos);
 
     // 3. Pre/Post LayerNorm
     pre_ln_w_  = upload_f32_vis(gguf.require_tensor("v.pre_ln.weight"));

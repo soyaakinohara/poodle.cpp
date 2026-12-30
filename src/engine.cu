@@ -90,40 +90,365 @@ void free_q4k_soa(Q4KMatrixSoA& m) {
     cudaFree(m.hdr); m.hdr = nullptr;
 }
 
+// ============================================================================
+// Universal GGML Row Dequantizers & Q4_K Re-Quantizer (for mixed-quant GGUFs)
+// ============================================================================
+
+inline float f16_bits_to_f32(uint16_t h) {
+    half hv;
+    std::memcpy(&hv, &h, 2);
+    return __half2float(hv);
+}
+
+inline uint16_t f32_to_f16_bits(float f) {
+    half hv = __float2half(f);
+    uint16_t h;
+    std::memcpy(&h, &hv, 2);
+    return h;
+}
+
+inline uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+size_t ggml_row_bytes(GGMLType type, size_t k) {
+    switch (type) {
+        case GGMLType::F32:  return k * 4;
+        case GGMLType::F16:  return k * 2;
+        case GGMLType::BF16: return k * 2;
+        case GGMLType::Q4_0: return (k / 32) * 18;
+        case GGMLType::Q8_0: return (k / 32) * 34;
+        case GGMLType::Q4_K: return (k / QK_K) * sizeof(block_q4_K);
+        case GGMLType::Q5_K: return (k / QK_K) * 176;
+        case GGMLType::Q6_K: return (k / QK_K) * 210;
+        default:
+            throw std::runtime_error("Unsupported GGMLType for dequantization: " + std::to_string((uint32_t)type));
+    }
+}
+
+void dequantize_row_to_f32(const uint8_t* src, GGMLType type, size_t k, float* dst) {
+    switch (type) {
+        case GGMLType::F32:
+            std::memcpy(dst, src, k * sizeof(float));
+            return;
+        case GGMLType::F16: {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < k; ++i) dst[i] = f16_bits_to_f32(p[i]);
+            return;
+        }
+        case GGMLType::BF16: {
+            const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+            for (size_t i = 0; i < k; ++i) {
+                uint32_t u = (uint32_t)p[i] << 16;
+                std::memcpy(&dst[i], &u, 4);
+            }
+            return;
+        }
+        case GGMLType::Q4_0: {
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 18;
+                uint16_t dh; std::memcpy(&dh, bp, 2);
+                float d = f16_bits_to_f32(dh);
+                const uint8_t* qs = bp + 2;
+                float* y = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    y[j]      = (float((qs[j] & 0x0F)) - 8.0f) * d;
+                    y[j + 16] = (float((qs[j] >> 4))   - 8.0f) * d;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q8_0: {
+            size_t nb = k / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 34;
+                uint16_t dh; std::memcpy(&dh, bp, 2);
+                float d = f16_bits_to_f32(dh);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+                float* y = dst + b * 32;
+                for (int j = 0; j < 32; ++j) y[j] = float(qs[j]) * d;
+            }
+            return;
+        }
+        case GGMLType::Q4_K: {
+            size_t nb = k / QK_K;
+            const block_q4_K* blks = reinterpret_cast<const block_q4_K*>(src);
+            for (size_t b = 0; b < nb; ++b) {
+                const auto& blk = blks[b];
+                float d = __half2float(blk.d), dmin = __half2float(blk.dmin);
+                float* y = dst + b * QK_K;
+                auto get_sm = [&](int j, uint8_t& sc, uint8_t& mn) {
+                    if (j < 4) { sc = blk.scales[j] & 63; mn = blk.scales[j + 4] & 63; }
+                    else { sc = (blk.scales[j + 4] & 0xF) | ((blk.scales[j - 4] >> 6) << 4);
+                           mn = (blk.scales[j + 4] >> 4)  | ((blk.scales[j]     >> 6) << 4); }
+                };
+                for (int c = 0; c < 4; ++c) {
+                    uint8_t sc1, mn1, sc2, mn2;
+                    get_sm(c * 2, sc1, mn1);
+                    get_sm(c * 2 + 1, sc2, mn2);
+                    float d1 = d * sc1, m1 = dmin * mn1;
+                    float d2 = d * sc2, m2 = dmin * mn2;
+                    const uint8_t* ql = blk.qs + c * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        y[c * 64 + l]      = d1 * float(ql[l] & 0x0F) - m1;
+                        y[c * 64 + 32 + l] = d2 * float(ql[l] >> 4)   - m2;
+                    }
+                }
+            }
+            return;
+        }
+        case GGMLType::Q5_K: {
+            size_t nb = k / QK_K;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 176;
+                uint16_t dh, dmh;
+                std::memcpy(&dh,  bp + 0, 2);
+                std::memcpy(&dmh, bp + 2, 2);
+                float d = f16_bits_to_f32(dh), dmin = f16_bits_to_f32(dmh);
+                const uint8_t* scales = bp + 4;
+                const uint8_t* qh     = bp + 16;
+                const uint8_t* qs     = bp + 48;
+                float* y = dst + b * QK_K;
+                auto get_sm = [&](int j, uint8_t& sc, uint8_t& mn) {
+                    if (j < 4) { sc = scales[j] & 63; mn = scales[j + 4] & 63; }
+                    else { sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+                           mn = (scales[j + 4] >> 4)  | ((scales[j]     >> 6) << 4); }
+                };
+                uint8_t u1 = 1, u2 = 2;
+                for (int c = 0; c < 4; ++c) {
+                    uint8_t sc1, mn1, sc2, mn2;
+                    get_sm(c * 2, sc1, mn1);
+                    get_sm(c * 2 + 1, sc2, mn2);
+                    float d1 = d * sc1, m1 = dmin * mn1;
+                    float d2 = d * sc2, m2 = dmin * mn2;
+                    const uint8_t* ql = qs + c * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        y[c * 64 + l]      = d1 * float((ql[l] & 0x0F) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                        y[c * 64 + 32 + l] = d2 * float((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
+                    }
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            return;
+        }
+        case GGMLType::Q6_K: {
+            size_t nb = k / QK_K;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* bp = src + b * 210;
+                const uint8_t* ql = bp + 0;
+                const uint8_t* qh = bp + 128;
+                const int8_t*  sc = reinterpret_cast<const int8_t*>(bp + 192);
+                uint16_t dh; std::memcpy(&dh, bp + 208, 2);
+                float d = f16_bits_to_f32(dh);
+                float* y = dst + b * QK_K;
+                for (int n = 0; n < QK_K; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        int8_t q3 = (int8_t)((ql[l +  0] >> 4)  | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        int8_t q4 = (int8_t)((ql[l + 32] >> 4)  | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[l +  0] = d * float(sc[is + 0]) * float(q1);
+                        y[l + 32] = d * float(sc[is + 2]) * float(q2);
+                        y[l + 64] = d * float(sc[is + 4]) * float(q3);
+                        y[l + 96] = d * float(sc[is + 6]) * float(q4);
+                    }
+                    y  += 128;
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+            }
+            return;
+        }
+        default:
+            throw std::runtime_error("Unsupported GGMLType in dequantize_row_to_f32: " + std::to_string((uint32_t)type));
+    }
+}
+
+void quantize_row_q4_K(const float* x, block_q4_K* out, size_t k) {
+    size_t nb = k / QK_K;
+    for (size_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * QK_K;
+        auto& blk = out[b];
+        float scales_f[8], mins_f[8];
+        float max_scale = 0.0f, max_min = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            const float* xs = xb + j * 32;
+            float vmin = xs[0], vmax = xs[0];
+            for (int l = 1; l < 32; ++l) {
+                if (xs[l] < vmin) vmin = xs[l];
+                if (xs[l] > vmax) vmax = xs[l];
+            }
+            if (vmin > 0.0f) vmin = 0.0f;
+            float sc = (vmax - vmin) / 15.0f;
+            float mn = -vmin;
+            scales_f[j] = sc;
+            mins_f[j]   = mn;
+            if (sc > max_scale) max_scale = sc;
+            if (mn > max_min)   max_min   = mn;
+        }
+        float d_f    = (max_scale > 0.0f) ? (max_scale / 63.0f) : 0.0f;
+        float dmin_f = (max_min   > 0.0f) ? (max_min   / 63.0f) : 0.0f;
+        uint16_t dh  = f32_to_f16_bits(d_f);
+        uint16_t dmh = f32_to_f16_bits(dmin_f);
+        std::memcpy(&blk.d,    &dh,  2);
+        std::memcpy(&blk.dmin, &dmh, 2);
+        float d_eff    = f16_bits_to_f32(dh);
+        float dmin_eff = f16_bits_to_f32(dmh);
+        float inv_d    = (d_eff    > 0.0f) ? (1.0f / d_eff)    : 0.0f;
+        float inv_dmin = (dmin_eff > 0.0f) ? (1.0f / dmin_eff) : 0.0f;
+
+        uint8_t sc_q[8], mn_q[8];
+        for (int j = 0; j < 8; ++j) {
+            int sq = (int)std::lround(scales_f[j] * inv_d);
+            int mq = (int)std::lround(mins_f[j]   * inv_dmin);
+            sc_q[j] = (uint8_t)std::max(0, std::min(63, sq));
+            mn_q[j] = (uint8_t)std::max(0, std::min(63, mq));
+        }
+        for (int j = 0; j < 4; ++j) {
+            blk.scales[j]     = sc_q[j] | ((sc_q[j + 4] >> 4) << 6);
+            blk.scales[j + 4] = mn_q[j] | ((mn_q[j + 4] >> 4) << 6);
+            blk.scales[j + 8] = (sc_q[j + 4] & 0xF) | ((mn_q[j + 4] & 0xF) << 4);
+        }
+
+        for (int c = 0; c < 4; ++c) {
+            float d1 = d_eff * sc_q[c * 2],     m1 = dmin_eff * mn_q[c * 2];
+            float d2 = d_eff * sc_q[c * 2 + 1], m2 = dmin_eff * mn_q[c * 2 + 1];
+            float inv1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+            float inv2 = (d2 > 0.0f) ? (1.0f / d2) : 0.0f;
+            const float* x1 = xb + c * 64;
+            const float* x2 = xb + c * 64 + 32;
+            uint8_t* ql = blk.qs + c * 32;
+            for (int l = 0; l < 32; ++l) {
+                int q1 = std::max(0, std::min(15, (int)std::lround((x1[l] + m1) * inv1)));
+                int q2 = std::max(0, std::min(15, (int)std::lround((x2[l] + m2) * inv2)));
+                ql[l] = (uint8_t)(q1 | (q2 << 4));
+            }
+        }
+    }
+}
+
+void convert_rows_to_q4k_parallel(
+    const TensorInfo& t,
+    size_t row_start,
+    size_t num_rows,
+    size_t col_blk_start,
+    size_t num_k_blocks,
+    std::vector<block_q4_K>& out
+) {
+    size_t total_k = (size_t)t.dims[0];
+    size_t row_bytes = ggml_row_bytes(t.type, total_k);
+    out.resize(num_rows * num_k_blocks);
+    unsigned int n_threads = std::min<unsigned int>(std::max<unsigned int>(1, std::thread::hardware_concurrency()), 16);
+    if (num_rows < 64) n_threads = 1;
+
+    auto worker = [&](size_t r0, size_t r1) {
+        std::vector<float> fbuf(total_k);
+        for (size_t r = r0; r < r1; ++r) {
+            const uint8_t* src_row = t.data + (row_start + r) * row_bytes;
+            dequantize_row_to_f32(src_row, t.type, total_k, fbuf.data());
+            quantize_row_q4_K(fbuf.data() + col_blk_start * QK_K,
+                              out.data() + r * num_k_blocks,
+                              num_k_blocks * QK_K);
+        }
+    };
+
+    if (n_threads <= 1) {
+        worker(0, num_rows);
+    } else {
+        std::vector<std::thread> threads;
+        size_t chunk = (num_rows + n_threads - 1) / n_threads;
+        for (unsigned int ti = 0; ti < n_threads; ++ti) {
+            size_t r0 = ti * chunk;
+            size_t r1 = std::min(num_rows, r0 + chunk);
+            if (r0 < r1) threads.emplace_back(worker, r0, r1);
+        }
+        for (auto& th : threads) th.join();
+    }
+}
+
 void upload_q4k_rows_soa(const TensorInfo& t, int row_start, int num_rows, Q4KMatrixSoA& dst, size_t dst_block_offset = 0) {
-    size_t k_blocks = t.dims[0] / QK_K;
-    const block_q4_K* src = reinterpret_cast<const block_q4_K*>(t.data) + (size_t)row_start * k_blocks;
-    pack_q4k_n8_and_upload(src, k_blocks, (size_t)num_rows, k_blocks, dst, dst_block_offset);
+    size_t k_blocks = (size_t)t.dims[0] / QK_K;
+    if (t.type == GGMLType::Q4_K) {
+        const block_q4_K* src = reinterpret_cast<const block_q4_K*>(t.data) + (size_t)row_start * k_blocks;
+        pack_q4k_n8_and_upload(src, k_blocks, (size_t)num_rows, k_blocks, dst, dst_block_offset);
+    } else {
+        std::vector<block_q4_K> tmp;
+        convert_rows_to_q4k_parallel(t, (size_t)row_start, (size_t)num_rows, 0, k_blocks, tmp);
+        pack_q4k_n8_and_upload(tmp.data(), k_blocks, (size_t)num_rows, k_blocks, dst, dst_block_offset);
+    }
 }
 
 void upload_q4k_cols_soa(const TensorInfo& t, int blk_start, int num_k_blocks, Q4KMatrixSoA& dst) {
-    size_t total_k_blocks = t.dims[0] / QK_K;
-    size_t num_rows = t.dims[1];
-    const block_q4_K* src = reinterpret_cast<const block_q4_K*>(t.data) + blk_start;
-    pack_q4k_n8_and_upload(src, total_k_blocks, num_rows, (size_t)num_k_blocks, dst, 0);
+    size_t total_k_blocks = (size_t)t.dims[0] / QK_K;
+    size_t num_rows = (size_t)t.dims[1];
+    if (t.type == GGMLType::Q4_K) {
+        const block_q4_K* src = reinterpret_cast<const block_q4_K*>(t.data) + blk_start;
+        pack_q4k_n8_and_upload(src, total_k_blocks, num_rows, (size_t)num_k_blocks, dst, 0);
+    } else {
+        std::vector<block_q4_K> tmp;
+        convert_rows_to_q4k_parallel(t, 0, num_rows, (size_t)blk_start, (size_t)num_k_blocks, tmp);
+        pack_q4k_n8_and_upload(tmp.data(), (size_t)num_k_blocks, num_rows, (size_t)num_k_blocks, dst, 0);
+    }
 }
 
 float* upload_f32_tensor(const TensorInfo& t) {
+    size_t ne = 1;
+    for (uint64_t d : t.dims) ne *= (size_t)d;
     float* d_ptr = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_ptr, t.nbytes));
-    CUDA_CHECK(cudaMemcpy(d_ptr, t.data, t.nbytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&d_ptr, ne * sizeof(float)));
+    if (t.type == GGMLType::F32) {
+        CUDA_CHECK(cudaMemcpy(d_ptr, t.data, ne * sizeof(float), cudaMemcpyHostToDevice));
+    } else {
+        std::vector<float> tmp(ne);
+        dequantize_row_to_f32(t.data, t.type, ne, tmp.data());
+        CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), ne * sizeof(float), cudaMemcpyHostToDevice));
+    }
     return d_ptr;
 }
 
 half* upload_bf16_as_f16_tensor(const TensorInfo& t) {
-    size_t n = t.nbytes / 2;
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(t.data);
-    std::vector<half> tmp(n);
-    for (size_t i = 0; i < n; ++i) {
-        uint32_t u = (uint32_t)src[i] << 16;
-        float f;
-        std::memcpy(&f, &u, 4);
-        tmp[i] = __float2half(f);
+    size_t ne = 1;
+    for (uint64_t d : t.dims) ne *= (size_t)d;
+    std::vector<half> tmp(ne);
+    if (t.type == GGMLType::F16) {
+        std::memcpy(tmp.data(), t.data, ne * sizeof(half));
+    } else if (t.type == GGMLType::BF16) {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(t.data);
+        for (size_t i = 0; i < ne; ++i) {
+            uint32_t u = (uint32_t)src[i] << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            tmp[i] = __float2half(f);
+        }
+    } else {
+        std::vector<float> fbuf(ne);
+        dequantize_row_to_f32(t.data, t.type, ne, fbuf.data());
+        for (size_t i = 0; i < ne; ++i) tmp[i] = __float2half(fbuf[i]);
     }
     half* d_ptr = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_ptr, n * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), n * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc(&d_ptr, ne * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(d_ptr, tmp.data(), ne * sizeof(half), cudaMemcpyHostToDevice));
     return d_ptr;
+}
+
+void load_tensor_as_bf16_host(const TensorInfo& t, std::vector<uint16_t>& dst) {
+    size_t ne = 1;
+    for (uint64_t d : t.dims) ne *= (size_t)d;
+    dst.resize(ne);
+    if (t.type == GGMLType::BF16) {
+        std::memcpy(dst.data(), t.data, ne * sizeof(uint16_t));
+    } else {
+        std::vector<float> fbuf(ne);
+        dequantize_row_to_f32(t.data, t.type, ne, fbuf.data());
+        for (size_t i = 0; i < ne; ++i) dst[i] = f32_to_bf16_bits(fbuf[i]);
+    }
 }
 
 inline float bf16_to_f32(uint16_t b) {
@@ -353,10 +678,19 @@ bool GlimmerEngine::init(const EngineConfig& cfg) {
         cublasLtCreate(&g.cublas_lt);
         CUDA_CHECK(cudaMalloc(&g.d_fp8_scales, 4 * sizeof(float)));
 
-        // Embeddings on GPU0 only
+        // Embeddings on GPU0 only (auto-convert non-Q4_K e.g. Q5_K/Q6_K/Q8_0 -> Q4_K)
         if (r == 0) {
-            CUDA_CHECK(cudaMalloc(&g.tok_embd, t_embd.nbytes));
-            CUDA_CHECK(cudaMemcpy(g.tok_embd, t_embd.data, t_embd.nbytes, cudaMemcpyHostToDevice));
+            size_t embd_k_blocks = (size_t)t_embd.dims[0] / QK_K;
+            size_t embd_rows     = (size_t)t_embd.dims[1];
+            size_t embd_bytes    = embd_rows * embd_k_blocks * sizeof(block_q4_K);
+            CUDA_CHECK(cudaMalloc(&g.tok_embd, embd_bytes));
+            if (t_embd.type == GGMLType::Q4_K) {
+                CUDA_CHECK(cudaMemcpy(g.tok_embd, t_embd.data, embd_bytes, cudaMemcpyHostToDevice));
+            } else {
+                std::vector<block_q4_K> tmp_embd;
+                convert_rows_to_q4k_parallel(t_embd, 0, embd_rows, 0, embd_k_blocks, tmp_embd);
+                CUDA_CHECK(cudaMemcpy(g.tok_embd, tmp_embd.data(), embd_bytes, cudaMemcpyHostToDevice));
+            }
         }
         // Vocab-parallel lm_head (SoA)
         alloc_q4k_soa(g.lm_head, (size_t)tp_vocab_size_ * (HIDDEN_DIM / QK_K));
@@ -541,10 +875,8 @@ bool GlimmerEngine::init_dflash(const std::string& path) {
     // Keep selector_predecessor & selector_successor in host RAM (0 VRAM, 10us walk!)
     const auto& t_sp = gguf.require_tensor("selector_predecessor.weight");
     const auto& t_sn = gguf.require_tensor("selector_successor.weight");
-    df_.h_sel_prev.resize(t_sp.nbytes / 2);
-    df_.h_sel_next.resize(t_sn.nbytes / 2);
-    std::memcpy(df_.h_sel_prev.data(), t_sp.data, t_sp.nbytes);
-    std::memcpy(df_.h_sel_next.data(), t_sn.data, t_sn.nbytes);
+    load_tensor_as_bf16_host(t_sp, df_.h_sel_prev);
+    load_tensor_as_bf16_host(t_sn, df_.h_sel_next);
 
     for (int il = 0; il < DF_NUM_LAYERS; ++il) {
         std::string p = "blk." + std::to_string(il) + ".";

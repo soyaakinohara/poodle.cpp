@@ -68,8 +68,17 @@ size_t compute_tensor_bytes(const std::vector<uint64_t>& dims, GGMLType type) {
         case GGMLType::F16:  return ne * 2;
         case GGMLType::BF16: return ne * 2;
         case GGMLType::Q4_0: return (ne / 32) * 18;
+        case GGMLType::Q4_1: return (ne / 32) * 20;
+        case GGMLType::Q5_0: return (ne / 32) * 22;
+        case GGMLType::Q5_1: return (ne / 32) * 24;
         case GGMLType::Q8_0: return (ne / 32) * 34;
+        case GGMLType::Q8_1: return (ne / 32) * 36;
+        case GGMLType::Q2_K: return (ne / QK_K) * 84;
+        case GGMLType::Q3_K: return (ne / QK_K) * 110;
         case GGMLType::Q4_K: return (ne / QK_K) * sizeof(block_q4_K);
+        case GGMLType::Q5_K: return (ne / QK_K) * 176;
+        case GGMLType::Q6_K: return (ne / QK_K) * 210;
+        case GGMLType::Q8_K: return (ne / QK_K) * 292;
         default:
             throw std::runtime_error("Unsupported GGMLType: " + std::to_string(static_cast<uint32_t>(type)));
     }

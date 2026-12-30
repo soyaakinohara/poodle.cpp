@@ -28,7 +28,17 @@ glimmer_handle glimmer_create_ex(
     cfg.max_ctx        = (max_ctx > 0) ? max_ctx : 32768;
     cfg.tp_size        = (tp_size == 1) ? 1 : 2;
     cfg.use_cuda_graph = (use_cuda_graph != 0);
-    if (!eng->init(cfg)) {
+    try {
+        if (!eng->init(cfg)) {
+            delete eng;
+            return nullptr;
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[Engine] EXCEPTION during init: %s\n", e.what());
+        delete eng;
+        return nullptr;
+    } catch (...) {
+        fprintf(stderr, "[Engine] UNKNOWN EXCEPTION during init!\n");
         delete eng;
         return nullptr;
     }
